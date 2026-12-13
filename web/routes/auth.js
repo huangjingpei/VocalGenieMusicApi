@@ -131,6 +131,31 @@ function createAuthRoutes({ sdk, store }) {
   );
 
   /**
+   * 账号密码登录（网易云网页通道）。
+   *
+   * 存在的理由：`/login/cellphone` 在网易云会被账号风控拦（10004），
+   * 而 `/api/w/login` 不走那套风控。App 自己登录在线时用它更稳。
+   */
+  router.post(
+    '/login/password',
+    asyncRoute(async (req, res) => {
+      const body = req.body || {};
+      const source = pickSource(body.source || req.query.source, sdk);
+      const result = await sdk.loginPassword({
+        username: String(body.username || body.email || ''),
+        password: String(body.password || ''),
+        source,
+      });
+      if (result.account && result.cookie) {
+        const token = store.put({ [source]: result.cookie });
+        res.json({ source, ...result, token });
+        return;
+      }
+      res.json({ source, ...result });
+    })
+  );
+
+  /**
    * 轮询扫码结果。
    * status=4 时返回 `cookie`（客户端保存）与 `token`（可选，播放器用）。
    */

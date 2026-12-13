@@ -311,6 +311,62 @@ function createNeteaseProvider({ config, trackIndex }) {
       };
     }
 
+    /**
+     * 密码登录（网页通道）。
+     *
+     * 为什么要单独开一条：`/login/cellphone` 无论走验证码还是密码，都会先过
+     * 网易云的账号风控（10004 安全风险），而 `/api/w/login` 走网页登录链路，
+     * 实测不触发这套风控——只有账号或密码错误（502）才失败。
+     *
+     * @param {{ username: string, password: string }} params
+     *        username 可为邮箱或手机号（网页登录页两种都支持）
+     */
+    async function loginPassword({ username, password } = {}) {
+      const name = String(username || '').trim();
+      const pwd = String(password || '');
+      if (!name) throw new AppError('请输入网易云账号（邮箱或手机号）', 400);
+      if (pwd.length < 6) throw new AppError('密码长度不足', 400);
+
+      const deviceCookie = await client.cookieWithDevice();
+      const resp = await client
+        .request('/login', {
+          email: name,
+          password: pwd,
+          timestamp: Date.now(),
+        }, { cookie: deviceCookie })
+        .catch((err) => {
+          const mapped = toAuthError(err);
+          if (mapped) throw mapped;
+          throw err;
+        });
+
+      const body = resp.body || {};
+      if (Number(body?.code) !== 200) {
+        const reason = body?.message || body?.msg || `上游返回 code=${body?.code}`;
+        throw new AppError(`账号密码登录失败：${reason}`, 401, { code: body?.code ?? null });
+      }
+
+      const rawCookie = cookiesToString(resp.cookie) || String(body?.cookie || '').trim();
+      const cookie = sanitizeNeteaseCookie(rawCookie) || rawCookie;
+      if (!cookie) throw new AppError('账号密码登录失败：上游未返回 cookie', 502);
+
+      const profile = body?.profile || body?.account || {};
+      const account = {
+        cookie,
+        userId: profile.userId || body?.account?.id || null,
+        nickname: profile.nickname || null,
+      };
+      if (!stateless) client.saveAccount(account);
+
+      return {
+        status: 4,
+        account: true,
+        userid: account.userId,
+        nickname: account.nickname,
+        cookie,
+      };
+    }
+
     /** 二维码登录：生成（匿名即可，不需要客户端登录态） */
     async function qr() {
       const keyResp = await client.get('/login/qr/key', { timestamp: Date.now() });
@@ -442,7 +498,7 @@ function createNeteaseProvider({ config, trackIndex }) {
       fetchTrackByUid,
       resolveAudio,
       lyric,
-      auth: { status: () => client.publicAccount, sendCode, loginCellphone, qr, check, logout, verify },
+      auth: { status: () => client.publicAccount, sendCode, loginCellphone, loginPassword, qr, check, logout, verify },
     };
   }
 

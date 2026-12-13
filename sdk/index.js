@@ -11,8 +11,8 @@
  *   await sdk.search({ keywords: '晴天', source: 'all' });
  *
  * 能力清单（这五条是产品流程的底座，缺一不可）：
- *   登录   loginQr / loginCheck / sendCode / loginCellphone / vipStatus
- *          扫码或手机号验证码 → 拿 cookie → 校验会员
+ *   登录   loginQr / loginCheck / sendCode / loginCellphone / loginPassword / vipStatus
+ *          扫码 / 手机验证码 / 账号密码 → 拿 cookie → 校验会员
  *   搜索   search / resolveMany                 聚合检索、批量预热
  *   歌词   lyric                                 LRC 已解析成结构化行
  *   试听   resolve（trial 标记 + 同名替代）        付费曲目 60s 片段兜底
@@ -250,6 +250,28 @@ function createMusicSdk(options = {}) {
   }
 
   /**
+   * 账号密码登录（目前仅网易云网页通道）。
+   *
+   * 与 loginCellphone 的差别不是参数，而是**上游链路**：验证码登录走
+   * `/login/cellphone`，会被网易云的账号风控（10004）拦；密码登录走
+   * `/api/w/login`，实测不触发该风控，适合「App 在线导致并发登录被判定
+   * 有风险」的场景。
+   *
+   * @param {{ username: string, password: string, source?: string }} params
+   */
+  async function loginPassword({ username, password, source } = {}) {
+    const provider = authProvider(source);
+    if (typeof provider.auth.loginPassword !== 'function') {
+      throw new AppError('该音源不支持账号密码登录', 503);
+    }
+    const result = await provider.auth.loginPassword({ username, password });
+    if (result.account && !result.cookie && provider.client?.exportCookie) {
+      return { ...result, cookie: provider.client.exportCookie() };
+    }
+    return result;
+  }
+
+  /**
    * 轮询扫码结果。status=4 时返回可直接交给客户端保存的 cookie 串。
    * 服务端不落盘 —— 登录态归客户端所有。
    * @param {string} key
@@ -367,6 +389,7 @@ function createMusicSdk(options = {}) {
     loginCheck,
     sendCode,
     loginCellphone,
+    loginPassword,
     vipStatus,
     onlineSearch,
     onlinePrepare,

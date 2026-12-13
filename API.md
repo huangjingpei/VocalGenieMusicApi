@@ -70,6 +70,7 @@ App                          服务端                       酷狗/网易云
 | `GET` | `/api/login/check` | `key`, `source` | 成功后含 `cookie` 与 `token` |
 | `POST` | `/api/captcha/sent` | body `{source?, mobile}` | `{ ok, mobile(脱敏), expireSec, resendAfterSec }` |
 | `POST` | `/api/login/cellphone` | body `{source?, mobile, code, userid?}` | 与扫码登录同构：`{ status:4, account:true, userid, nickname, cookie, token }` |
+| `POST` | `/api/login/password` | body `{source?, username, password}` | 同上；**仅网易云**，走网页通道（`/api/w/login`），不触发短信登录的账号风控 |
 | `GET` | `/api/login/verify` | `source`, `uid?`, `br?` | `{ account, expired, userid, vip:{isVip,…}, probe }`，无 cookie 返回 401 |
 | `POST` | `/api/login/logout` | `token` | 仅丢弃服务端令牌，客户端需自行删本地 cookie |
 
