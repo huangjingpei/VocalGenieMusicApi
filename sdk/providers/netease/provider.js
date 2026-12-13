@@ -33,10 +33,29 @@ const LEVEL_BY_BR = { 128: 'standard', 192: 'higher', 320: 'exhigh', 740: 'lossl
  */
 const AUTH_CODE_HINT = {
   400: { status: 400, message: '手机号或参数不正确' },
+  301: { status: 401, message: '登录态已失效，请重新登录' },
+  // 410：号码本身有效、验证码也校验通过，但该号码没有网易云账号。
+  // 用 404 而不是 410，App 可据此直接把用户导向注册页。
+  410: { status: 404, message: '该手机号尚未注册网易云音乐，请先在网易云 App 注册后再登录' },
   502: { status: 401, message: '手机号或密码不正确' },
   503: { status: 400, message: '验证码错误，请重新输入' },
   509: { status: 429, message: '操作过于频繁，请稍后再试' },
 };
+
+/**
+ * 把上游登录业务码翻译成 App 可消费的 AppError。
+ *
+ * 未收录的码返回 null，由调用方决定原样抛出还是加前缀。抽成纯函数是为了
+ * 让 sendCode / loginCellphone 共用同一份映射，也便于单测覆盖。
+ *
+ * @param {{code?: number|string}} err 已由 client 层包装的错误
+ * @returns {AppError|null}
+ */
+function toAuthError(err) {
+  const code = Number(err && err.code);
+  const hint = AUTH_CODE_HINT[code];
+  return hint ? new AppError(hint.message, hint.status, { code }) : null;
+}
 
 /**
  * 网易云 fee → 统一 payType（0 免费 / 1 会员或付费）
@@ -210,8 +229,8 @@ function createNeteaseProvider({ config, trackIndex }) {
         ctcode: String(countrycode),
         timestamp: Date.now(),
       }).catch((err) => {
-        const hint = AUTH_CODE_HINT[Number(err?.code)];
-        if (hint) throw new AppError(`验证码发送失败：${hint.message}`, hint.status, { code: err.code });
+        const mapped = toAuthError(err);
+        if (mapped) throw new AppError(`验证码发送失败：${mapped.message}`, mapped.status, { code: Number(err.code) });
         throw err;
       });
       if (Number(body?.code) !== 200) {
@@ -248,9 +267,9 @@ function createNeteaseProvider({ config, trackIndex }) {
           timestamp: Date.now(),
         })
         .catch((err) => {
-          // 验证码错误等业务码在 client 层已抛成 AppError，这里换成对用户有意义的提示
-          const hint = AUTH_CODE_HINT[Number(err?.code)];
-          if (hint) throw new AppError(hint.message, hint.status, { code: err.code });
+          // 验证码错误 / 号码未注册等业务码在 client 层已抛成 AppError，这里换成对用户有意义的提示
+          const mapped = toAuthError(err);
+          if (mapped) throw mapped;
           throw err;
         });
       const body = resp.body || {};
@@ -449,4 +468,4 @@ function createNeteaseProvider({ config, trackIndex }) {
   };
 }
 
-module.exports = { createNeteaseProvider, toTrack, LEVEL_BY_BR };
+module.exports = { createNeteaseProvider, toTrack, toAuthError, LEVEL_BY_BR };
