@@ -147,18 +147,22 @@ function createMusicSdk(options = {}) {
     // 统一在这里把 LRC 解析成结构化行，客户端不必各自写正则：
     // 上游 LRC 混着 [ti:] [ar:] [hash:] [offset:] 等元信息行，
     // 客户端若简单按行切会把它们当歌词显示。
-    const parsed = raw?.lrc ? parseLrc(raw.lrc) : { synced: false, meta: {}, lines: [], plain: '' };
+    const parsed = raw?.lrc ? parseLrc(raw.lrc) : { synced: false, meta: {}, lines: [], plain: '', lrc: '' };
     const translated = raw?.translatedLrc ? parseLrc(raw.translatedLrc) : null;
 
     return {
       uid,
       ...raw,
+      // lrc 换成清洗后的版本：客户端直接拿去喂播放器也不会显示元信息标签
+      lrc: parsed.lrc,
       // synced 以解析结果为准（原字段只看正则，会把只有元信息的文件误判为同步）
       synced: parsed.synced,
       meta: parsed.meta,
       lines: parsed.lines,
       plain: parsed.plain,
       translatedLines: translated ? translated.lines : null,
+      // 翻译歌词同样给一份干净 LRC，保持两个字段口径一致
+      translatedLrc: translated ? translated.lrc : null,
     };
   }
 

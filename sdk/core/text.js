@@ -179,7 +179,35 @@ function parseLrc(lrc) {
     meta,
     lines,
     plain: lines.map((l) => l.text).join('\n'),
+    // 重建的干净 LRC：无元信息标签，[offset] 已折算进时间轴。
+    // 老播放器/原生 App 的歌词控件只认 LRC 字符串，直接甩原始响应会把
+    // [ti:] [hash:] 这类标签当歌词显示——那正是之前截图里的「乱码」。
+    lrc: buildLrc(lines, meta.offset),
   };
+}
+
+/**
+ * 把结构化歌词行重建为 LRC 字符串。
+ *
+ * - 元信息行不再输出（调用方已有 meta 对象）
+ * - offset 折算进时间戳，避免丢掉 [offset:] 后歌词整体错位
+ * - 时间戳按厘秒四舍五入后再拆分钟，杜绝 `[00:60.00]` 这种非法值
+ *
+ * @param {Array<{t: number|null, text: string}>} lines
+ * @param {string|number} [offsetMs] LRC 规范中 offset 单位为毫秒，正值表示歌词提前
+ * @returns {string}
+ */
+function buildLrc(lines, offsetMs) {
+  const shift = (Number(offsetMs) || 0) / 1000;
+  const stamp = (sec) => {
+    const cs = Math.max(0, Math.round((sec - shift) * 100));
+    const min = Math.floor(cs / 6000);
+    const rest = ((cs % 6000) / 100).toFixed(2).padStart(5, '0');
+    return `[${String(min).padStart(2, '0')}:${rest}]`;
+  };
+  return lines
+    .map((l) => (l.t == null ? l.text : `${stamp(l.t)}${l.text}`))
+    .join('\n');
 }
 
 /** 是否包含同步时间轴（逐行歌词） */
@@ -236,6 +264,7 @@ module.exports = {
   stripTags,
   parseLrcMeta,
   parseLrc,
+  buildLrc,
   isSyncedLrc,
   similarity,
   matchesTrack,
