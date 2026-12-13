@@ -73,6 +73,115 @@ function parseLrcMeta(lrc) {
   return meta;
 }
 
+/**
+ * LRC 里合法的元信息标签名（白名单）。
+ *
+ * 必须用白名单而非「任意 [xx:yy]」：歌词正文也可能以方括号开头
+ * （如 `[和声]`、`[Rap]`），用通配会把真歌词一并删掉。
+ */
+const LRC_META_KEYS = new Set([
+  'id', 'ar', 'ti', 'al', 'by', 'au', 're', 've', 'length', 'offset',
+  'hash', 'sign', 'qq', 'total', 'kana', 'language', 'author', 'tool', 'encoding', 'lrclink', 'org',
+]);
+
+/** 时间轴标签：[mm:ss] / [mm:ss.xx] / [mm:ss.xxx] / [mm:ss:xx] */
+const LRC_TIME_RE = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
+/** 单个标签的通用形态，用于判断整行是否只有标签 */
+const LRC_TAG_RE = /\[([^\]]*)\]/g;
+
+/** 清掉不可见字符：BOM、零宽空格、方向控制符 */
+function stripInvisible(input) {
+  return String(input || '').replace(/[\uFEFF\u200B-\u200F\u202A-\u202E\u2060]/g, '');
+}
+
+/**
+ * 解析 LRC 为结构化歌词行。
+ *
+ * 上游（酷狗 / 网易云）返回的 LRC 混着两类行：
+ *  1) 元信息行 `[ti:xx] [ar:xx] [hash:xx] [offset:0] ...` —— 不是歌词
+ *  2) 正文行 `[00:12.34]歌词` —— 时间标签还可能一行多个（合唱/循环段）
+ *
+ * 这里一次性处理干净，返回结构供 API 和客户端直接消费，
+ * 免得每个客户端各写一套正则、各踩一遍坑。
+ *
+ * @param {string} lrc
+ * @returns {{
+ *   synced: boolean,
+ *   meta: Record<string, string>,
+ *   lines: Array<{ t: number|null, text: string }>,
+ *   plain: string,
+ * }}
+ */
+function parseLrc(lrc) {
+  const text = stripInvisible(lrc).replace(/\r\n?/g, '\n').replace(/\n+$/, '');
+  const meta = {};
+  /** @type {Array<{t: number|null, text: string, i: number}>} */
+  const rows = [];
+
+  text.split('\n').forEach((rawLine, i) => {
+    const line = rawLine.trim();
+    if (!line) return;
+
+    // 提取所有时间标签，并记下最后一个标签结束位置
+    const times = [];
+    let lastEnd = 0;
+    LRC_TIME_RE.lastIndex = 0;
+    let m;
+    while ((m = LRC_TIME_RE.exec(line))) {
+      const min = Number(m[1]);
+      const sec = Number(m[2]);
+      const frac = m[3] ? Number(m[3].padEnd(3, '0')) : 0;
+      times.push(min * 60 + sec + frac / 1000);
+      lastEnd = LRC_TIME_RE.lastIndex;
+    }
+
+    // 去掉时间标签后剩下的内容
+    const body = line.slice(lastEnd).trim();
+
+    // 判断这行是不是「只有元信息标签」
+    const tags = line.match(LRC_TAG_RE) || [];
+    const isMetaOnly =
+      tags.length > 0 &&
+      tags.every((tag) => {
+        const inner = tag.slice(1, -1);
+        const idx = inner.indexOf(':');
+        if (idx < 0) return false;
+        return LRC_META_KEYS.has(inner.slice(0, idx).trim().toLowerCase());
+      }) &&
+      // 正文里不能再有别的内容（`[ar:xx] 真歌词` 这种要保留正文）
+      body.replace(LRC_TAG_RE, '').trim() === '';
+
+    if (isMetaOnly) {
+      for (const tag of tags) {
+        const inner = tag.slice(1, -1);
+        const idx = inner.indexOf(':');
+        meta[inner.slice(0, idx).trim().toLowerCase()] = inner.slice(idx + 1).trim();
+      }
+      return;
+    }
+
+    if (!body) return; // 只有时间标签没有文字（纯时间轴占位）
+
+    if (!times.length) {
+      rows.push({ t: null, text: body, i });
+      return;
+    }
+    for (const t of times) rows.push({ t, text: body, i });
+  });
+
+  // 排序：有时间的按时间升序（同一时刻保持原顺序），无时间的保持原顺序排在最后
+  const timed = rows.filter((r) => r.t != null).sort((a, b) => a.t - b.t || a.i - b.i);
+  const untimed = rows.filter((r) => r.t == null).sort((a, b) => a.i - b.i);
+  const lines = [...timed, ...untimed].map(({ t, text: body }) => ({ t, text: body }));
+
+  return {
+    synced: timed.length > 0,
+    meta,
+    lines,
+    plain: lines.map((l) => l.text).join('\n'),
+  };
+}
+
 /** 是否包含同步时间轴（逐行歌词） */
 function isSyncedLrc(lrc) {
   return /\[\d{1,3}:\d{2}/.test(String(lrc || ''));
@@ -126,6 +235,8 @@ module.exports = {
   parseClock,
   stripTags,
   parseLrcMeta,
+  parseLrc,
+  stripInvisible,
   isSyncedLrc,
   similarity,
   matchesTrack,

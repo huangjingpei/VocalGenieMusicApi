@@ -62,7 +62,7 @@ App 应提示重新扫码，而不是静默降级。
 | `GET` | `/api/resolve/batch` | `uids`(逗号分隔,≤50),`br`,`c`(并发≤8) | `{ items[], errors[], ok, requested }`，单曲失败不影响整体 |
 | `GET` | `/api/stream` | `uid`,`br` + 登录态 | 音频流，支持 `Range`（206），响应头 `X-Trial-Sec` 标试听时长 |
 | `GET` | `/api/download` | 同上 | 同上，`Content-Disposition: attachment` + 中文文件名 |
-| `GET` | `/api/lyric` | `uid` | `{ lrc, synced, translatedLrc? }` |
+| `GET` | `/api/lyric` | `uid` | `{ lrc, synced, meta, lines[], plain, translatedLrc?, translatedLines? }`，见下 |
 | `GET` | `/api/cover` | `uid` 或 `url`, `size`(300/480) | 图片代理（酷狗图床要 Referer） |
 
 `br` 取值：`128` / `320` / `740`(flac)。非会员账号请求高音质会自动降级，
@@ -114,6 +114,27 @@ App 应提示重新扫码，而不是静默降级。
   "filename": "周杰伦 - 晴天（试听60秒）.mp3"
 }
 ```
+
+**歌词（已解析，客户端不必自己写正则）**
+
+```json
+{
+  "uid": "kugou:...", "provider": "kugou", "synced": true,
+  "meta": { "ti": "当爱在靠近", "ar": "刘若英", "al": "Love & the City", "offset": "0" },
+  "lines": [
+    { "t": 0,    "text": "刘若英 - 当爱在靠近" },
+    { "t": 0.52, "text": "作词：潘协庆/李宗盛" },
+    { "t": 18.4, "text": "真的想寂寞的时候有个伴" }
+  ],
+  "plain": "刘若英 - 当爱在靠近\n作词：潘协庆/李宗盛\n...",
+  "lrc": "[id:$00000000]\r\n[ar:刘若英]\r\n..."
+}
+```
+
+`lines` 是**唯一推荐消费的字段**：`t` 为秒（浮点），无时间轴的歌词为 `null`。
+上游 LRC 里的 `[ti:]` `[ar:]` `[al:]` `[hash:]` `[offset:]` `[sign:]` `[total:]` `[id:]`
+等元信息已被剔除——直接按行切分原始 `lrc` 会把这些标签当歌词渲染。
+`lrc` 原样保留，仅在需要自己处理时使用。
 
 **会员校验**
 

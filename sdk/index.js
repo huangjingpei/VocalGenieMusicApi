@@ -34,7 +34,7 @@ const { createOnlineSource } = require('./services/online-source');
 const { createSearchService } = require('./services/search-service');
 const { createResolver } = require('./services/resolver');
 const { AppError } = require('./core/errors');
-const { coverUrl } = require('./core/text');
+const { coverUrl, parseLrc } = require('./core/text');
 const { withContext } = require('./providers/registry');
 
 /**
@@ -120,7 +120,24 @@ function createMusicSdk(options = {}) {
       throw new AppError('该音源暂不提供歌词', 503);
     }
     const provider = withContext(base, ctx);
-    return { uid, ...(await provider.lyric(track)) };
+    const raw = await provider.lyric(track);
+
+    // 统一在这里把 LRC 解析成结构化行，客户端不必各自写正则：
+    // 上游 LRC 混着 [ti:] [ar:] [hash:] [offset:] 等元信息行，
+    // 客户端若简单按行切会把它们当歌词显示。
+    const parsed = raw?.lrc ? parseLrc(raw.lrc) : { synced: false, meta: {}, lines: [], plain: '' };
+    const translated = raw?.translatedLrc ? parseLrc(raw.translatedLrc) : null;
+
+    return {
+      uid,
+      ...raw,
+      // synced 以解析结果为准（原字段只看正则，会把只有元信息的文件误判为同步）
+      synced: parsed.synced,
+      meta: parsed.meta,
+      lines: parsed.lines,
+      plain: parsed.plain,
+      translatedLines: translated ? translated.lines : null,
+    };
   }
 
   /** 按 uid 取曲目（宿主用于生成文件名等） */
