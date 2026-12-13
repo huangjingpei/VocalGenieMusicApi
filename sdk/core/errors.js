@@ -27,13 +27,6 @@ class AppError extends Error {
   }
 }
 
-const errors = {
-  badRequest: (msg) => new AppError(msg, 400),
-  notFound: (msg) => new AppError(msg, 404),
-  upstream: (msg, code) => new AppError(msg, 502, { code }),
-  unavailable: (msg) => new AppError(msg, 503),
-};
-
 /** 从任意错误中提取可展示文案与上游错误码 */
 function describeError(err) {
   const body = err && err.body;
@@ -45,4 +38,4 @@ function describeError(err) {
   return { message: String(message), code: code ?? null };
 }
 
-module.exports = { AppError, errors, describeError };
+module.exports = { AppError, describeError };

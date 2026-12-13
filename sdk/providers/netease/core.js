@@ -48,6 +48,7 @@ const ROUTE_EXCEPTIONS = {
 const PASS_THROUGH_CODES = new Set([201, 302, 400, 502, 800, 801, 802, 803]);
 
 let routeTable = null;
+let routeList = null;
 let vendorRequest = null;
 let cookieTool = null;
 
@@ -187,11 +188,16 @@ async function call(route, query = {}, options = {}) {
   };
 }
 
-/** 供健康检查 / 文档使用的接口清单 */
+/**
+ * 供健康检查 / 文档使用的接口清单。
+ * 结果缓存：healthz 会被监控频繁轮询，没必要每次都对 351 个键排序。
+ */
 function listRoutes() {
-  return [...getRouteTable().keys()].sort();
+  if (!routeList) routeList = [...getRouteTable().keys()].sort();
+  return routeList;
 }
 
+/** 该路由是否由内置内核提供（宿主自检 / 文档生成用） */
 function hasRoute(route) {
   return getRouteTable().has(route);
 }

@@ -39,9 +39,10 @@ function createApp() {
   // ---- HTTP 装配 ----
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '256kb' }));
 
-  // 网易云上游全量接口（351 个）挂到 /api/ne，独立命名空间，与业务 API 隔离
+  // 网易云上游全量接口（351 个）挂到 /api/ne，独立命名空间，与业务 API 隔离。
+  // 必须挂在 express.json 之前：上游部分接口要接收大 body（歌单导入等），
+  // 而业务 API 只需要 256kb，先挂全局解析会让这些接口提前 413。
   if (config.netease.enabled && config.netease.gateway) {
     app.use(
       config.netease.gatewayPath,
@@ -52,6 +53,8 @@ function createApp() {
       })
     );
   }
+
+  app.use(express.json({ limit: '256kb' }));
 
   app.use('/api', createSearchRoutes(deps));
   app.use('/api', createTrackRoutes(deps));

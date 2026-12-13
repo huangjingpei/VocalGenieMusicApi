@@ -52,6 +52,20 @@ function parseCookieString(raw) {
   if (token) account.token = token;
   if (dfid) account.dfid = dfid;
   if (mid) account.KUGOU_API_MID = mid;
+
+  // 设备身份必须回读：登录那一刻由服务端生成并写进 cookie 串，
+  // 客户端之后每次带着它回来。若不回读，就会用「cookie 串的 MD5」重新派生，
+  // 导致同一账号的设备指纹在登录前后不一致（上游容易判为异常设备）。
+  const guid = pick('KUGOU_API_GUID', 'guid');
+  const webgl = pick('KUGOU_API_WEBGL', 'webgl');
+  const dev = pick('KUGOU_API_DEV', 'dev');
+  const mac = pick('KUGOU_API_MAC', 'mac');
+  const platform = pick('KUGOU_API_PLATFORM', 'platform');
+  if (guid) account.KUGOU_API_GUID = guid;
+  if (webgl) account.KUGOU_API_WEBGL = webgl;
+  if (dev) account.KUGOU_API_DEV = dev;
+  if (mac) account.KUGOU_API_MAC = mac;
+  if (platform) account.KUGOU_API_PLATFORM = platform;
   return account;
 }
 
@@ -110,6 +124,12 @@ class KugouSession {
       this.dev = String(config.kugou.dev || seed.slice(0, 10)).toUpperCase();
 
       this.account = parseCookieString(options.raw);
+      // 客户端带回来的设备身份优先（保证登录前后是同一台「设备」）
+      if (this.account.KUGOU_API_GUID) this.guid = String(this.account.KUGOU_API_GUID);
+      if (this.account.KUGOU_API_WEBGL) this.webgl = String(this.account.KUGOU_API_WEBGL);
+      if (this.account.KUGOU_API_DEV) this.dev = String(this.account.KUGOU_API_DEV);
+      if (this.account.KUGOU_API_MAC) this.mac = String(this.account.KUGOU_API_MAC);
+      if (this.account.KUGOU_API_PLATFORM) this.platform = String(this.account.KUGOU_API_PLATFORM);
       const fixedMid = this.account.KUGOU_API_MID || this.account.mid;
       if (fixedMid) this.mid = String(fixedMid);
       return;

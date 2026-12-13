@@ -22,7 +22,7 @@ const { app, sdk } = createApp();
 sdk.prune();
 
 const server = app.listen(config.server.port, config.server.host, () => {
-  const sources = sdk.registry.describe();
+  const sources = sdk.sources();
   console.log(`[KuGou Web] 服务已启动: http://${config.server.host}:${config.server.port}`);
   console.log(`[KuGou Web] SDK v${sdk.version} | 数据目录: ${config.paths.data}`);
   console.log(`[KuGou Web] 已启用音源: ${sources.map((s) => s.label).join(' / ') || '(无)'}`);

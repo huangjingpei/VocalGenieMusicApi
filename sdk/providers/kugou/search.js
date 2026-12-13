@@ -83,4 +83,4 @@ function createKugouSearch({ session, call, cache }) {
   return { search, toTrack };
 }
 
-module.exports = { createKugouSearch, toTrack, coverUrl };
+module.exports = { createKugouSearch, toTrack };

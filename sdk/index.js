@@ -3,19 +3,28 @@
 /**
  * 音乐服务 SDK —— 公开入口（门面）。
  *
- * 这是唯一被宿主（web / CLI / 其他进程）require 的文件。
+ * 这是唯一被宿主（web / CLI / App 后端 / 其他进程）require 的文件。
  * 宿主不需要知道 provider、service、vendor 的内部结构，只面对这一份契约。
  *
  *   const { createMusicSdk } = require('./sdk');
  *   const sdk = createMusicSdk();
  *   await sdk.search({ keywords: '晴天', source: 'all' });
  *
+ * 能力清单（这五条是产品流程的底座，缺一不可）：
+ *   登录   loginQr / loginCheck / vipStatus     扫码→拿 cookie→校验会员
+ *   搜索   search / resolveMany                 聚合检索、批量预热
+ *   歌词   lyric                                 LRC 已解析成结构化行
+ *   试听   resolve（trial 标记 + 同名替代）        付费曲目 60s 片段兜底
+ *   下载   resolve 返回的 filename/headers/url   同一份取链结果直接落盘
+ *
  * 设计要点：
  *   - 零 Express / 零 HTTP 依赖，可被任何运行时直接调用
  *   - 所有实现通过 Provider 契约 + 服务体系装配，宿主只做 I/O 适配
- *   - 门面暴露两类东西：语义化方法（search/resolve/lyric/login…）
- *     与资源引用（config/trackIndex/registry），后者供宿主做流式代理等深度集成
+ *   - 门面只暴露语义化方法，宿主不接触 trackIndex / registry / vendor
  */
+
+const fs = require('node:fs');
+const path = require('node:path');
 
 const APP_VERSION = (() => {
   try {
@@ -65,15 +74,24 @@ function createMusicSdk(options = {}) {
   /**
    * 聚合搜索。
    * @param {object} params
-   * @param {{cookie?: string}} [ctx] 客户端携带的登录态（无状态模式）
+   * @param {{cookies?: Record<string,string>, cookie?: string}} [ctx] 客户端携带的登录态
    */
   function search(params, ctx) {
     return searchService.search(params, ctx);
   }
 
   /**
-   * 统一取链（含试听标记、同名免费替代版本）。
-   * 带上 ctx.cookie 时，签名里的 userid 即真实会员，付费曲目可拿到完整音质。
+   * 统一取链 —— 试听与下载共用同一个入口。
+   *
+   * 返回里已经包含终端需要的全部信息：
+   *   url       直链（可直接给播放器，也可直接落盘）
+   *   trial     是否只是试听片段
+   *   filename  保存文件名（试听会带「（试听60秒）」）
+   *   headers   直连 CDN 需要带的 Referer / UA
+   *
+   * @param {string} uid
+   * @param {number} br
+   * @param {{cookies?: Record<string,string>, cookie?: string}} [ctx]
    */
   function resolve(uid, br, ctx) {
     return resolver.resolve(uid, br, ctx);
@@ -82,13 +100,15 @@ function createMusicSdk(options = {}) {
   /**
    * 批量取链：进入列表页时预热，点击即播。
    * 单曲失败不影响其他曲目，错误收集在 errors 里返回。
+   * 结果按入参 uids 顺序排列，客户端可按下标直接对齐列表项。
    *
    * @param {string[]} uids
    * @param {number} br
-   * @param {{cookie?: string, concurrency?: number}} [ctx]
+   * @param {{cookies?: Record<string,string>, cookie?: string, concurrency?: number}} [ctx]
    */
   async function resolveMany(uids, br, ctx) {
     const list = [...new Set((uids || []).filter(Boolean))].slice(0, 50);
+    const order = new Map(list.map((uid, i) => [uid, i]));
     const limit = Math.max(1, Math.min(8, Number(ctx?.concurrency) || 4));
     const items = [];
     const errors = [];
@@ -109,10 +129,12 @@ function createMusicSdk(options = {}) {
     }
 
     await Promise.all(Array.from({ length: Math.min(limit, list.length) }, worker));
+    items.sort((a, b) => order.get(a.uid) - order.get(b.uid));
+    errors.sort((a, b) => order.get(a.uid) - order.get(b.uid));
     return { br, items, errors, requested: list.length, ok: items.length };
   }
 
-  /** 按 uid 取歌词（自动路由到所属音源） */
+  /** 按 uid 取歌词（自动路由到所属音源，LRC 已解析成结构化行） */
   async function lyric(uid, ctx) {
     const track = trackIndex.require(uid);
     const base = registry.forTrack(track);
@@ -140,36 +162,33 @@ function createMusicSdk(options = {}) {
     };
   }
 
-  /** 按 uid 取曲目（宿主用于生成文件名等） */
-  function getTrack(uid) {
-    return trackIndex.require(uid);
-  }
-
   /** 按 uid 查曲目，不存在返回 null（非抛错场景，如封面代理） */
   function findTrack(uid) {
     return trackIndex.get(uid) || null;
   }
 
-  /** 音源清单 */
+  /** 音源清单（含能力声明，客户端据此决定展示哪些入口） */
   function sources() {
     return registry.describe();
   }
 
-  /** 取指定音源实现（宿主需要读 headers / capabilities 时用） */
+  /** 取指定音源实现（宿主打印设备指纹等诊断信息时用） */
   function providerOf(id) {
     return registry.get(id);
   }
 
+  // ---------------- 登录（无状态：登录态归客户端所有） ----------------
+
   /**
-   * 无状态扫码登录：取二维码（不创建任何服务端会话）。
-   * @param {string} [id]
+   * 取扫码二维码（不创建任何服务端会话）。
+   * @param {string} [id] 音源 id，不传取第一个支持登录的
    */
   function loginQr(id) {
     return authProvider(id).auth.qr();
   }
 
   /**
-   * 轮询扫码结果。成功时返回可直接交给客户端保存的 cookie 串。
+   * 轮询扫码结果。status=4 时返回可直接交给客户端保存的 cookie 串。
    * 服务端不落盘 —— 登录态归客户端所有。
    * @param {string} key
    * @param {string} [id]
@@ -203,9 +222,43 @@ function createMusicSdk(options = {}) {
     return provider;
   }
 
-  /** 第三方完整音源（B站）检索 */
-  function searchOnlineSources(track) {
-    return onlineSource.searchSources(track);
+  // ---------------- 第三方完整音源（付费曲目兜底） ----------------
+
+  /**
+   * 按曲目检索第三方候选音源。
+   * @param {string} uid
+   */
+  async function onlineSearch(uid) {
+    const track = trackIndex.require(uid);
+    const items = await onlineSource.searchSources(track);
+    return { uid, title: track.title, artist: track.artist, sources: items };
+  }
+
+  /**
+   * 落地第三方音源并返回播放/下载所需信息。
+   * 宿主只需要把它给的文件路径喂给静态流式响应即可。
+   *
+   * @param {string} bvid
+   * @param {string} [uid] 用于生成中文文件名，可省略
+   * @returns {Promise<{bvid: string, file: string, ext: string, size: number, filename: string}>}
+   */
+  async function onlinePrepare(bvid, uid) {
+    const file = await onlineSource.ensureFile(bvid);
+    const ext = path.extname(file).slice(1) || 'mp3';
+    const track = uid ? trackIndex.get(uid) : null;
+    const audio = { ext, trial: false };
+    return {
+      bvid,
+      file,
+      ext,
+      size: fs.statSync(file).size,
+      filename: track ? filenameFor(track, audio) : `${bvid}.${ext}`,
+    };
+  }
+
+  /** 与 resolver 内部保持同一套命名规则 */
+  function filenameFor(track, audio) {
+    return resolver.filenameOf(track, audio);
   }
 
   /** 服务状态快照（宿主健康检查直接转发） */
@@ -243,13 +296,7 @@ function createMusicSdk(options = {}) {
   return {
     version: APP_VERSION,
     config,
-    // 资源引用：宿主做流式代理 / 深度集成时需要
-    trackIndex,
-    registry,
-    searchService,
-    resolver,
-    onlineSource,
-    // 语义化方法
+    // 业务能力
     search,
     resolve,
     resolveMany,
@@ -257,13 +304,13 @@ function createMusicSdk(options = {}) {
     loginQr,
     loginCheck,
     vipStatus,
-    getTrack,
+    onlineSearch,
+    onlinePrepare,
+    // 辅助
     findTrack,
     coverUrl,
     sources,
     providerOf,
-    authProvider,
-    searchOnlineSources,
     health,
     neteaseCore,
     prune,

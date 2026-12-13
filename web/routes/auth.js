@@ -20,36 +20,35 @@ const { asyncRoute } = require('../http/wrap');
 const { readLoginContext } = require('../http/login-ctx');
 const { AppError } = require('../../sdk/core/errors');
 
-const SOURCES = new Set(['kugou', 'netease']);
-
-function pickSource(raw, registry) {
+/** 从音源清单里挑一个支持登录的实现 */
+function pickSource(raw, sdk) {
+  const list = sdk.sources().filter((s) => s.capabilities?.login);
+  if (!list.length) throw new AppError('没有支持登录的音源', 503);
   const id = String(raw || '').trim();
-  if (id && SOURCES.has(id)) return id;
-  const fallback = registry.describe().find((s) => s.capabilities?.login);
-  if (!fallback) throw new AppError('没有支持登录的音源', 503);
-  return fallback.id;
+  return list.find((s) => s.id === id)?.id || list[0].id;
 }
 
 function createAuthRoutes({ sdk, store }) {
   const router = express.Router();
-  const { registry } = sdk;
 
   /**
    * 用客户端带来的 cookie 换一个短令牌。
    * 令牌只是「播放器 URL 放不下 cookie」的折中，服务端重启即失效。
+   *
+   * 优先级：body 显式给的 > 请求头/query 带的（body 更明确，不被旁路覆盖）
    */
   router.post(
     '/session',
     asyncRoute(async (req, res) => {
       const body = req.body || {};
       const cookies = {};
-      for (const id of SOURCES) {
+      for (const id of sdk.sources().map((s) => s.id)) {
         const raw = body[id] || (body.cookies && body.cookies[id]);
         if (raw && String(raw).trim()) cookies[id] = String(raw).trim();
       }
-      // 也允许从头/query 读，方便直接用 header 换令牌
-      const fromReq = readLoginContext(req, store).cookies;
-      Object.assign(cookies, fromReq);
+      for (const [id, raw] of Object.entries(readLoginContext(req, store).cookies)) {
+        if (raw && !cookies[id]) cookies[id] = raw;
+      }
 
       if (!Object.keys(cookies).length) {
         throw new AppError('缺少登录态（body.kugou / body.netease）', 400);
@@ -67,7 +66,7 @@ function createAuthRoutes({ sdk, store }) {
   /** 当前请求携带了哪些登录态（不代表上游仍然有效，有效性用 /login/verify） */
   router.get('/login/status', (req, res) => {
     const ctx = readLoginContext(req, store);
-    const list = registry.describe().filter((s) => s.capabilities?.login);
+    const list = sdk.sources().filter((s) => s.capabilities?.login);
     res.json({
       via: ctx.via,
       sources: list.map((s) => ({
@@ -85,7 +84,7 @@ function createAuthRoutes({ sdk, store }) {
   router.get(
     '/login/qr',
     asyncRoute(async (req, res) => {
-      const source = pickSource(req.query.source, registry);
+      const source = pickSource(req.query.source, sdk);
       const result = await sdk.loginQr(source);
       res.json({ source, ...result });
     })
@@ -98,7 +97,7 @@ function createAuthRoutes({ sdk, store }) {
   router.get(
     '/login/check',
     asyncRoute(async (req, res) => {
-      const source = pickSource(req.query.source, registry);
+      const source = pickSource(req.query.source, sdk);
       const result = await sdk.loginCheck(String(req.query.key || ''), source);
       if (Number(result.status) === 4 && result.cookie) {
         const token = store.put({ [source]: result.cookie });
@@ -117,7 +116,7 @@ function createAuthRoutes({ sdk, store }) {
     '/login/verify',
     asyncRoute(async (req, res) => {
       const ctx = readLoginContext(req, store);
-      const source = pickSource(req.query.source, registry);
+      const source = pickSource(req.query.source, sdk);
       const cookie = ctx.cookies[source];
       if (!cookie) throw new AppError(`缺少 ${source} 登录态，请先扫码登录`, 401);
 
@@ -141,4 +140,4 @@ function createAuthRoutes({ sdk, store }) {
   return router;
 }
 
-module.exports = { createAuthRoutes };
+module.exports = { createAuthRoutes, pickSource };

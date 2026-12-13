@@ -1,0 +1,9 @@
+# 统一行尾，避免 Windows 上出现整文件 diff
+* text=auto eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.html text eol=lf
+
+# 第三方副本必须逐字节原样，任何换行转换都会让 vendor:check 失败
+sdk/vendor/** -text

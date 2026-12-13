@@ -86,30 +86,47 @@ web/routes → web/http → sdk/index（门面）
 
 ## SDK 门面（`sdk/index.js`）
 
+门面就是产品能力的全部清单 —— 宿主不需要知道 provider / vendor 的存在。
+
+| 流程 | 方法 | 说明 |
+|---|---|---|
+| 登录 | `loginQr(id)` / `loginCheck(key, id)` / `vipStatus({cookie,...})` | 扫码→拿 cookie→校验会员；服务端不落盘 |
+| 搜索 | `search({keywords,page,limit,source}, ctx)` | 多音源交错合并，单源失败降级 |
+| 预热 | `resolveMany(uids, br, ctx)` | 并发≤8，结果按入参顺序返回 |
+| 试听 | `resolve(uid, br, ctx)` | `trial:true` + `trialSec` + 同名免费替代 |
+| 下载 | `resolve(...)` 的返回 | 同一份结果即含 `url / filename / headers`，直接落盘 |
+| 歌词 | `lyric(uid, ctx)` | LRC 已解析为 `lines[{t,text}]`，元信息已剔除 |
+| 兜底音源 | `onlineSearch(uid)` / `onlinePrepare(bvid, uid)` | 第三方完整音轨检索与落地 |
+
 ```js
 const { createMusicSdk } = require('./sdk');
-const sdk = createMusicSdk();          // 可传 { config } 注入测试配置
+const sdk = createMusicSdk();            // 可传 { config } 注入测试配置
 
-await sdk.search({ keywords: '晴天', source: 'all' });
-await sdk.resolve(uid, 320);           // { url, br, trial, alternatives, ... }
-await sdk.lyric(uid);                  // { lrc, synced, title, artist }
-sdk.getTrack(uid); sdk.findTrack(uid);
-sdk.sources(); sdk.providerOf('kugou'); sdk.authProvider();
-sdk.searchOnlineSources(track);        // 第三方完整音源候选
-sdk.health();                          // 健康快照，宿主直接转发
-sdk.neteaseCore();                     // 内置内核（宿主挂 351 接口用）
-sdk.prune();                           // 清理过期音源
+const found = await sdk.search({ keywords: '晴天', source: 'all' }, ctx);
+const [item] = found.items;
+
+const audio = await sdk.resolve(item.uid, 320, ctx);
+// → { url, br, size, ext, trial, trialSec, filename, headers, alternatives }
+//   url      给播放器直接播
+//   filename 给 Content-Disposition / 本地落盘用（试听会带「（试听60秒）」）
+//   headers  直连 CDN 要带的 Referer / UA
+
+await fetch(audio.url, { headers: audio.headers });          // 下载
+await sdk.lyric(item.uid, ctx);                              // 歌词
+sdk.onlineSearch(item.uid); sdk.onlinePrepare('BV1xx', item.uid);
+sdk.health(); sdk.sources(); sdk.neteaseCore(); sdk.prune();
 ```
 
-同时暴露 `config / trackIndex / registry / searchService / resolver / onlineSource`，
-供宿主做流式代理等深度集成 —— 但**不需要**的时候就不要用，否则耦合会重新长回来。
+**门面不暴露内部结构**：`trackIndex / registry / searchService / resolver / onlineSource`
+都是私有实现，`web/` 里一处都没有引用（`grep sdk.trackIndex` 应为空）。
+宿主需要的一切（文件名、请求头、曲目展示信息）都由语义化方法的返回值提供。
 
 `web/app.js` 的全部装配代码只有：
 
 ```js
 const sdk = createMusicSdk({ config });
-app.use('/api', createSearchRoutes(sdk));   // 路由拿到的就是 sdk
-app.use('/', createSystemRoutes(sdk));
+app.use('/api', createSearchRoutes({ sdk, store }));   // 路由拿到的就是 sdk
+app.use('/', createSystemRoutes({ sdk }));
 ```
 
 ## 网易云移植策略

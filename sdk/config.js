@@ -24,8 +24,6 @@ const DATA_DIR = process.env.MUSIC_DATA_DIR
 
 const config = {
   paths: {
-    sdk: SDK_DIR,
-    project: PROJECT_DIR,
     data: DATA_DIR,
     cache: path.join(DATA_DIR, 'cache'),
     account: path.join(DATA_DIR, 'account.json'),
@@ -47,7 +45,6 @@ const config = {
     urlTtlMs: 3 * 60_000,
     lyricTtlMs: 30 * 60_000,
     onlineSearchTtlMs: 10 * 60_000,
-    altTtlMs: 10 * 60_000,
     maxEntries: 500,
   },
 

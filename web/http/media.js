@@ -6,6 +6,10 @@
  * 两种场景：
  *   1) 本地文件（第三方音源缓存）→ 支持 Range，可直接拖动进度条
  *   2) 上游 CDN 直链（酷狗/网易云）→ 服务端代理，解决跨域与防盗链
+ *
+ * 两者都要处理「客户端中途断开」：拖进度条时浏览器会主动掐掉上一个请求，
+ * 若不跟着中止，上游连接和内存会一直挂到自然超时，几个人同时拖就能把
+ * 服务端的连接池占满。
  */
 
 const fs = require('node:fs');
@@ -22,6 +26,18 @@ const MIME_BY_EXT = {
 
 function mimeOf(ext) {
   return MIME_BY_EXT[String(ext || '').toLowerCase()] || 'application/octet-stream';
+}
+
+/** 客户端断开时销毁本地读流 */
+function pipeWithAbort(stream, res) {
+  res.on('close', () => {
+    if (!stream.destroyed) stream.destroy();
+  });
+  stream.on('error', () => {
+    if (!res.headersSent) res.status(500).end();
+    else res.destroy();
+  });
+  stream.pipe(res);
 }
 
 /**
@@ -66,11 +82,11 @@ function serveLocalFile(req, res, file, opts = {}) {
     res.status(206);
     res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
     res.setHeader('Content-Length', String(end - start + 1));
-    fs.createReadStream(file, { start, end }).pipe(res);
+    pipeWithAbort(fs.createReadStream(file, { start, end }), res);
     return;
   }
   res.setHeader('Content-Length', String(total));
-  fs.createReadStream(file).pipe(res);
+  pipeWithAbort(fs.createReadStream(file), res);
 }
 
 /**
@@ -84,11 +100,23 @@ async function proxyUpstreamAudio(req, res, opts) {
   const upstreamHeaders = { ...headers };
   if (req.headers.range) upstreamHeaders.Range = req.headers.range;
 
+  // 客户端断开（拖进度条 / 关页面）时同步中止上游下载
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+
   let upstream;
   try {
-    upstream = await fetch(url, { headers: upstreamHeaders, redirect: 'follow' });
-  } catch {
+    upstream = await fetch(url, {
+      headers: upstreamHeaders,
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (controller.signal.aborted) return; // 客户端已走，无需响应
     if (!res.headersSent) res.status(502).json({ error: '音频代理失败，请稍后重试' });
+    else res.destroy();
     return;
   }
 
@@ -113,6 +141,7 @@ async function proxyUpstreamAudio(req, res, opts) {
     res.end();
     return;
   }
+
   const reader = upstream.body.getReader();
   try {
     for (;;) {
@@ -126,7 +155,10 @@ async function proxyUpstreamAudio(req, res, opts) {
     }
     res.end();
   } catch {
-    res.destroy();
+    // 上游中断或我们主动 abort：都不该是 500
+    if (!res.writableEnded) res.destroy();
+  } finally {
+    reader.cancel().catch(() => {});
   }
 }
 

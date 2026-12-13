@@ -32,7 +32,6 @@ module.exports = {
     ...sdkConfig.paths,
     web: WEB_DIR,
     public: path.join(WEB_DIR, 'public'),
-    serverLog: path.join(WEB_DIR, '_web.log'),
   },
 
   netease: {

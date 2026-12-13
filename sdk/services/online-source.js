@@ -47,7 +47,13 @@ function createOnlineSource({ config }) {
     }
   }
 
-  async function biliJson(url, timeoutMs = 15_000) {
+  /**
+   * 统一的 B 站 JSON 请求（带 buvid3 指纹，避免 412 风控）。
+   * @param {string} url
+   * @param {{timeoutMs?: number, referer?: string}} [opts]
+   */
+  async function biliJson(url, opts = {}) {
+    const { timeoutMs = 15_000, referer = 'https://www.bilibili.com/' } = opts;
     const b3 = await biliFinger();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -56,7 +62,7 @@ function createOnlineSource({ config }) {
         signal: controller.signal,
         headers: {
           'User-Agent': cfg.userAgent,
-          Referer: 'https://www.bilibili.com/',
+          Referer: referer,
           Cookie: b3 ? `buvid3=${b3}` : '',
         },
       });
@@ -101,26 +107,13 @@ function createOnlineSource({ config }) {
 
     let out = [];
     try {
-      const b3 = await biliFinger();
       const url =
         'https://api.bilibili.com/x/web-interface/search/type?search_type=video&page=1&page_size=20&keyword=' +
         encodeURIComponent(keyword);
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 20_000);
-      let json;
-      try {
-        const resp = await fetch(url, {
-          signal: controller.signal,
-          headers: {
-            'User-Agent': cfg.userAgent,
-            Referer: 'https://search.bilibili.com/',
-            Cookie: b3 ? `buvid3=${b3}` : '',
-          },
-        });
-        json = await resp.json();
-      } finally {
-        clearTimeout(timer);
-      }
+      const json = await biliJson(url, {
+        timeoutMs: 20_000,
+        referer: 'https://search.bilibili.com/',
+      });
 
       if (json?.code === 0) {
         out = (json?.data?.result || [])
@@ -257,14 +250,6 @@ function createOnlineSource({ config }) {
     });
   }
 
-  function fileOf(bvid) {
-    const mp3 = path.join(cacheDir, `${bvid}.mp3`);
-    if (fs.existsSync(mp3)) return mp3;
-    const m4a = path.join(cacheDir, `${bvid}.m4a`);
-    if (fs.existsSync(m4a)) return m4a;
-    return mp3;
-  }
-
   /** 确保音源已落地（并发请求共用同一任务） */
   async function ensureFile(bvid) {
     if (!BVID_RE.test(bvid)) throw new AppError('无效的音源 ID', 400);
@@ -334,15 +319,21 @@ function createOnlineSource({ config }) {
     return removed;
   }
 
+  let statSnapshot = { count: 0, at: 0 };
+  /** 缓存文件数（healthz 会频繁调用，5 秒内复用上一次扫描结果） */
   function stats() {
+    if (Date.now() - statSnapshot.at < 5_000) return statSnapshot.count;
+    let count = 0;
     try {
-      return fs.readdirSync(cacheDir).filter((f) => /\.(mp3|m4a)$/.test(f)).length;
+      count = fs.readdirSync(cacheDir).filter((f) => /\.(mp3|m4a)$/.test(f)).length;
     } catch {
-      return 0;
+      count = 0;
     }
+    statSnapshot = { count, at: Date.now() };
+    return count;
   }
 
-  return { searchSources, ensureFile, fileOf, prune, stats, audioSource };
+  return { searchSources, ensureFile, prune, stats, audioSource };
 }
 
 module.exports = { createOnlineSource };

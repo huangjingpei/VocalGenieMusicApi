@@ -19,9 +19,6 @@ const path = require('node:path');
 
 const { AppError } = require('../../core/errors');
 
-/** 网易云业务码里「不是错误」的那些（登录轮询、需要登录等） */
-const DEFAULT_PASS_CODES = [201, 302, 400, 502, 800, 801, 802, 803];
-
 class NeteaseClient {
   /**
    * @param {object} config
@@ -195,4 +192,4 @@ class NeteaseClient {
   }
 }
 
-module.exports = { NeteaseClient, DEFAULT_PASS_CODES };
+module.exports = { NeteaseClient };

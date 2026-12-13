@@ -22,12 +22,12 @@ const { NeteaseClient } = require('./client');
 /** 前端 br → 网易云音质档位 */
 const LEVEL_BY_BR = { 128: 'standard', 320: 'exhigh', 740: 'lossless', 999: 'lossless' };
 
-/** 网易云 fee → 统一 payType（0 免费 / 1 会员或付费） */
+/**
+ * 网易云 fee → 统一 payType（0 免费 / 1 会员或付费）
+ * fee: 0 免费 / 1 VIP / 4 购买专辑 / 8 低音质免费（仍需会员才能听高音质）
+ */
 function mapPayType(fee) {
-  const n = Number(fee);
-  if (n === 0) return 0;
-  if (n === 8) return 1;
-  return 1;
+  return Number(fee) === 0 ? 0 : 1;
 }
 
 /** 网易云歌曲 → Track */

@@ -236,7 +236,6 @@ module.exports = {
   stripTags,
   parseLrcMeta,
   parseLrc,
-  stripInvisible,
   isSyncedLrc,
   similarity,
   matchesTrack,
