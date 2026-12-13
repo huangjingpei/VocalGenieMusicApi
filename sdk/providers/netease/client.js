@@ -48,6 +48,24 @@ function sanitizeNeteaseCookie(raw) {
   return [...pairs.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
 }
 
+/** 合并多段 cookie 串：同名键后出现的覆盖前面的 */
+function mergeCookies(...parts) {
+  const merged = parts.map((p) => sanitizeNeteaseCookie(p)).filter(Boolean).join('; ');
+  return sanitizeNeteaseCookie(merged);
+}
+
+/**
+ * 进程内的匿名设备身份缓存。
+ *
+ * 网易云的登录风控要求请求携带**已登记的设备身份**（`deviceId` + `MUSIC_A`），
+ * 缺失时 `/login/cellphone` 直接返回 10004「当前登录存在安全风险」。
+ * 上游 `/register/anonimous` 正是官方登记入口：它下发 `MUSIC_A` 并把
+ * 本次使用的 `deviceId` 写入 global.deviceId。
+ *
+ * 设备身份不是账号凭证，进程内复用即可，绝不落盘。
+ */
+let deviceProfile = null;
+
 class NeteaseClient {
   /**
    * @param {object} config
@@ -153,11 +171,56 @@ class NeteaseClient {
   }
 
   /**
+   * 确保存在一个已向网易云登记的匿名设备身份（进程内复用）。
+   *
+   * 仅 inprocess 模式可用：HTTP 模式下设备身份由那个独立进程自己维护。
+   * 失败时返回 null，调用方按「没有设备身份」继续，不阻断主流程。
+   *
+   * @returns {Promise<{deviceId: string, cookie: string}|null>}
+   */
+  async ensureDevice() {
+    if (this.mode !== 'inprocess') return null;
+    if (deviceProfile) return deviceProfile;
+
+    const core = require('./core');
+    try {
+      const { body, cookie } = await core.call(
+        '/register/anonimous',
+        { timestamp: Date.now() },
+        { ip: this.callIp }
+      );
+      const deviceId = global.deviceId;
+      if (Number(body?.code) !== 200 || !deviceId) return null;
+      deviceProfile = {
+        deviceId: String(deviceId),
+        cookie: sanitizeNeteaseCookie((cookie || []).join('; ')),
+      };
+      return deviceProfile;
+    } catch (err) {
+      // 设备登记失败不应让登录直接失败：退回「无设备身份」的旧行为
+      console.warn('[netease] 匿名设备登记失败:', err.message);
+      return null;
+    }
+  }
+
+  /**
+   * 账号 cookie 与设备身份合并后的 cookie 串。
+   *
+   * 顺序：设备 → 账号，账号字段优先（登录后客户端带来的 cookie 必须生效）。
+   * 显式写入 deviceId，避免依赖 global 状态。
+   */
+  async cookieWithDevice() {
+    const device = await this.ensureDevice();
+    if (!device) return this.cookie;
+    return mergeCookies(device.cookie, `deviceId=${device.deviceId}`, this.cookie);
+  }
+
+  /**
    * 调用上游接口，只返回 body。
    *
    * @param {string} route 上游路由，如 `/cloudsearch`、`/song/url/v1`
    * @param {Record<string, any>} [params]
-   * @param {{ allowCodes?: number[], ip?: string }} [options]
+   * @param {{ allowCodes?: number[], ip?: string, cookie?: string }} [options]
    */
   async get(route, params = {}, options = {}) {
     const { body } = await this.request(route, params, options);
@@ -177,14 +240,16 @@ class NeteaseClient {
     if (this.mode === 'inprocess') {
       return this.getInProcess(route, params, allowCodes, options);
     }
-    return this.getOverHttp(route, params, allowCodes);
+    return this.getOverHttp(route, params, allowCodes, options);
   }
 
   async getInProcess(route, params, allowCodes, options) {
     // 延迟 require：未启用网易云时完全不初始化 vendor
     const core = require('./core');
     const query = { ...params };
-    if (this.cookie) query.cookie = this.cookie;
+    // options.cookie 用于「设备身份 + 账号」合并后的场景（登录类接口）
+    const cookie = options.cookie !== undefined ? options.cookie : this.cookie;
+    if (cookie) query.cookie = cookie;
 
     let result;
     try {
@@ -202,7 +267,7 @@ class NeteaseClient {
     return { body, cookie: result?.cookie || [] };
   }
 
-  async getOverHttp(route, params, allowCodes) {
+  async getOverHttp(route, params, allowCodes, options = {}) {
     const url = new URL(this.baseUrl + route);
     for (const [k, v] of Object.entries(params)) {
       if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
@@ -212,7 +277,8 @@ class NeteaseClient {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     const headers = { 'User-Agent': 'Mozilla/5.0' };
-    headers.Cookie = this.cookie || `NMTID=00O${Date.now()}`;
+    const cookie = options.cookie !== undefined ? options.cookie : this.cookie;
+    headers.Cookie = cookie || `NMTID=00O${Date.now()}`;
 
     try {
       const resp = await fetch(url, { headers, signal: controller.signal });

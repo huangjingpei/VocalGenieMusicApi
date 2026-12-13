@@ -39,6 +39,7 @@ const AUTH_CODE_HINT = {
   410: { status: 404, message: '该手机号尚未注册网易云音乐，请先在网易云 App 注册后再登录' },
   502: { status: 401, message: '手机号或密码不正确' },
   503: { status: 400, message: '验证码错误，请重新输入' },
+  501: { status: 401, message: '该账号不存在或未绑定邮箱，请确认登录方式' },
   509: { status: 429, message: '操作过于频繁，请稍后再试' },
   // 风控两档：10004 设备环境可疑（新账号首次登录常见），-460 出口 IP 被标记。
   // 两者都不是参数问题，重试同一请求只会持续失败，必须引导换环境。
@@ -228,11 +229,13 @@ function createNeteaseProvider({ config, trackIndex }) {
       const phone = String(mobile || '').replace(/[\s-]/g, '');
       if (!/^\d{6,15}$/.test(phone)) throw new AppError('手机号格式不正确', 400);
 
+      // 先登记匿名设备：网易云按设备身份做风控，缺 deviceId 会直接拒绝
+      const deviceCookie = await client.cookieWithDevice();
       const body = await client.get('/captcha/sent', {
         phone,
         ctcode: String(countrycode),
         timestamp: Date.now(),
-      }).catch((err) => {
+      }, { cookie: deviceCookie }).catch((err) => {
         const mapped = toAuthError(err);
         if (mapped) throw new AppError(`验证码发送失败：${mapped.message}`, mapped.status, { code: Number(err.code) });
         throw err;
@@ -263,13 +266,15 @@ function createNeteaseProvider({ config, trackIndex }) {
       const captcha = String(code || '').trim();
       if (!/^\d{4,8}$/.test(captcha)) throw new AppError('验证码格式不正确', 400);
 
+      // 同上：登录请求必须携带已登记的设备身份，否则上游返回 10004
+      const deviceCookie = await client.cookieWithDevice();
       const resp = await client
         .request('/login/cellphone', {
           phone,
           captcha,
           countrycode: String(countrycode),
           timestamp: Date.now(),
-        })
+        }, { cookie: deviceCookie })
         .catch((err) => {
           // 验证码错误 / 号码未注册等业务码在 client 层已抛成 AppError，这里换成对用户有意义的提示
           const mapped = toAuthError(err);
