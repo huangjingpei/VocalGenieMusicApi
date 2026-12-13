@@ -4,8 +4,8 @@
  * 登录路由（无状态）。
  *
  * 核心约定：**服务端不持有任何音源账号**。
- * 扫码成功后，登录态（cookie 串）原样返回给 App，由 App 保存到
- * Keychain / Keystore，后续请求再带回来。
+ * 扫码或手机号验证码登录成功后，登录态（cookie 串）原样返回给 App，由 App
+ * 保存到 Keychain / Keystore，后续请求再带回来。
  *
  * 三种携带方式（由 /api/session 换短令牌是最省事的一种，适合播放器 URL）：
  *   X-Kugou-Cookie / X-Netease-Cookie   直接带完整 cookie
@@ -13,6 +13,7 @@
  *   ?ks= / Bearer <token>                 短令牌（内存 30 分钟，重启即失效）
  *
  * 统一状态码：0 二维码过期 / 1 待扫码 / 2 待确认 / 4 登录成功
+ * 手机号登录直接返回 status=4，客户端只需判断 account 字段。
  */
 
 const express = require('express');
@@ -86,6 +87,45 @@ function createAuthRoutes({ sdk, store }) {
     asyncRoute(async (req, res) => {
       const source = pickSource(req.query.source, sdk);
       const result = await sdk.loginQr(source);
+      res.json({ source, ...result });
+    })
+  );
+
+  /**
+   * 发送短信验证码（手机号登录第一步）。
+   * body: { source?, mobile }
+   */
+  router.post(
+    '/captcha/sent',
+    asyncRoute(async (req, res) => {
+      const body = req.body || {};
+      const source = pickSource(body.source || req.query.source, sdk);
+      const mobile = String(body.mobile || req.query.mobile || '');
+      res.json({ source, ...(await sdk.sendCode(mobile, source)) });
+    })
+  );
+
+  /**
+   * 手机号 + 验证码登录。
+   * body: { source?, mobile, code, userid? }
+   * 成功时返回 cookie（客户端保存）与 token（可选，播放器 URL 用）。
+   */
+  router.post(
+    '/login/cellphone',
+    asyncRoute(async (req, res) => {
+      const body = req.body || {};
+      const source = pickSource(body.source || req.query.source, sdk);
+      const result = await sdk.loginCellphone({
+        mobile: String(body.mobile || req.query.mobile || ''),
+        code: String(body.code || req.query.code || ''),
+        userid: body.userid || req.query.userid || undefined,
+        source,
+      });
+      if (result.account && result.cookie) {
+        const token = store.put({ [source]: result.cookie });
+        res.json({ source, ...result, token });
+        return;
+      }
       res.json({ source, ...result });
     })
   );

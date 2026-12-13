@@ -11,7 +11,8 @@
  *   await sdk.search({ keywords: '晴天', source: 'all' });
  *
  * 能力清单（这五条是产品流程的底座，缺一不可）：
- *   登录   loginQr / loginCheck / vipStatus     扫码→拿 cookie→校验会员
+ *   登录   loginQr / loginCheck / sendCode / loginCellphone / vipStatus
+ *          扫码或手机号验证码 → 拿 cookie → 校验会员
  *   搜索   search / resolveMany                 聚合检索、批量预热
  *   歌词   lyric                                 LRC 已解析成结构化行
  *   试听   resolve（trial 标记 + 同名替代）        付费曲目 60s 片段兜底
@@ -192,6 +193,40 @@ function createMusicSdk(options = {}) {
   }
 
   /**
+   * 发送短信验证码（手机号登录的第一步）。
+   * @param {string} mobile 手机号
+   * @param {string} [id] 音源 id，不传取第一个支持登录的
+   */
+  function sendCode(mobile, id) {
+    const provider = authProvider(id);
+    if (typeof provider.auth.sendCode !== 'function') {
+      throw new AppError('该音源不支持验证码登录', 503);
+    }
+    return provider.auth.sendCode({ mobile });
+  }
+
+  /**
+   * 手机号 + 验证码登录，返回与扫码登录同构的结果（cookie 交给客户端保存）。
+   *
+   * @param {{mobile: string, code: string, userid?: string|number, source?: string}} params
+   */
+  async function loginCellphone({ mobile, code, userid, source } = {}) {
+    const provider = authProvider(source);
+    if (typeof provider.auth.loginCellphone !== 'function') {
+      throw new AppError('该音源不支持手机号登录', 503);
+    }
+    const result = await provider.auth.loginCellphone({ mobile, code, userid });
+    // 与 loginCheck 同一兜底：确保一定有可交给客户端的 cookie 串
+    if (result.account && !result.cookie && provider.session?.exportCookie) {
+      return { ...result, cookie: provider.session.exportCookie() };
+    }
+    if (result.account && !result.cookie && provider.client?.exportCookie) {
+      return { ...result, cookie: provider.client.exportCookie() };
+    }
+    return result;
+  }
+
+  /**
    * 轮询扫码结果。status=4 时返回可直接交给客户端保存的 cookie 串。
    * 服务端不落盘 —— 登录态归客户端所有。
    * @param {string} key
@@ -307,6 +342,8 @@ function createMusicSdk(options = {}) {
     lyric,
     loginQr,
     loginCheck,
+    sendCode,
+    loginCellphone,
     vipStatus,
     onlineSearch,
     onlinePrepare,

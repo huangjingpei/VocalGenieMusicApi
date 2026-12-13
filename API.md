@@ -1,7 +1,7 @@
 # API 契约（移动端对接）
 
-> 服务端**不持有任何音源账号**。酷狗 / 网易云的登录态由 App 自己完成扫码并保存，
-> 每次请求带上来，服务端用它参与上游签名后立即丢弃（不落盘、不写日志）。
+> 服务端**不持有任何音源账号**。酷狗 / 网易云的登录态由 App 自己完成扫码或手机号
+> 验证码登录并保存，每次请求带上来，服务端用它参与上游签名后立即丢弃（不落盘、不写日志）。
 > 因此 VIP 权限天然跟随 App 用户，服务端不需要也不能替你管理会员。
 
 ## 一、登录态怎么带
@@ -36,6 +36,28 @@ App                         服务端                        酷狗/网易云
 
 `source` 取值：`kugou` | `netease`，不传则取第一个支持登录的音源。
 
+## 二之二、手机号登录流程
+
+```
+App                          服务端                       酷狗/网易云
+ |-- POST /api/captcha/sent -->|                             |
+ |   body:{source, mobile}     |-- 发短信（带设备 MID）------>|
+ |<-- { ok, expireSec:300,     |                             |
+ |      resendAfterSec:60 }    |                             |
+ |   开始 60s 倒计时            |                             |
+ |-- POST /api/login/cellphone>|                             |
+ |   body:{source, mobile,     |-- 校验 手机号+验证码 ------->|
+ |         code, userid?}      |                             |
+ |<-- { status:4, account:true,|                             |
+ |      userid, nickname,      |                             |
+ |      cookie, token }        |                             |
+ |                             |                             |
+ |  与扫码登录一样：cookie 存 Keychain/Keystore，token 可丢   |
+```
+
+两种登录方式产出的 `cookie` **完全等价**，后续请求没有任何区别。
+`loginModes: ["qr","cellphone"]` 由 `/api/sources` 下发，App 据此决定展示哪些入口。
+
 ## 三、接口
 
 ### 登录 / 会话
@@ -46,11 +68,27 @@ App                         服务端                        酷狗/网易云
 | `GET` | `/api/login/status` | — | `{ via, sources:[{id,label,carried}] }`；只表示"这次请求有没有带"，不代表上游仍有效 |
 | `GET` | `/api/login/qr` | `source` | `{ key, qrImg, expireSec }` |
 | `GET` | `/api/login/check` | `key`, `source` | 成功后含 `cookie` 与 `token` |
+| `POST` | `/api/captcha/sent` | body `{source?, mobile}` | `{ ok, mobile(脱敏), expireSec, resendAfterSec }` |
+| `POST` | `/api/login/cellphone` | body `{source?, mobile, code, userid?}` | 与扫码登录同构：`{ status:4, account:true, userid, nickname, cookie, token }` |
 | `GET` | `/api/login/verify` | `source`, `uid?`, `br?` | `{ account, expired, userid, vip:{isVip,…}, probe }`，无 cookie 返回 401 |
 | `POST` | `/api/login/logout` | `token` | 仅丢弃服务端令牌，客户端需自行删本地 cookie |
 
 `verify` 的 `expired: true` 表示 cookie 已失效（酷狗 20017 / 网易云 301），
-App 应提示重新扫码，而不是静默降级。
+App 应提示重新登录，而不是静默降级。
+
+**手机号登录**：`sendCode` → 用户输入验证码 → `loginCellphone`，两步都走 POST
+（含手机号，避免落进访问日志的 URL）。成功后拿到的 `cookie` 与扫码登录完全等价，
+同样存 Keychain / Keystore；服务端不保存任何账号。
+
+| 场景 | HTTP | `error` 文案 |
+|---|---|---|
+| 手机号/验证码格式不对 | `400` | `手机号格式不正确（需 11 位大陆号码）` / `验证码格式不正确` |
+| 验证码错误或已过期 | `400` | 酷狗 `验证码已失效，请重新获取`；网易云 `验证码错误，请重新输入` |
+| 发送过于频繁 | `429` | `操作过于频繁，请稍后再试` |
+| 账号被风控/需人机验证 | `401` | 上游原文，`code` 保留原始错误码 |
+
+`userid` 仅在同一个手机号绑定多个账号时才需要传（酷狗）；返回 `code: 20020`
+即验证码失效，App 应直接刷新倒计时让用户重新获取。
 
 ### 搜索 / 曲目
 

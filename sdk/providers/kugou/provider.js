@@ -105,6 +105,8 @@ function createKugouProvider({ config, trackIndex }) {
     capabilities: {
       default: true,
       login: true,
+      // 客户端可据此决定展示扫码还是手机号登录入口
+      loginModes: ['qr', 'cellphone'],
       trial: true,
       alternatives: true,
       stateless: config.kugou.stateless,

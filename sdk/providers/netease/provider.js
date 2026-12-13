@@ -17,10 +17,23 @@
 
 const { TtlCache } = require('../../core/cache');
 const { AppError } = require('../../core/errors');
-const { NeteaseClient } = require('./client');
+const { NeteaseClient, cookiesToString } = require('./client');
 
 /** 前端 br → 网易云音质档位 */
 const LEVEL_BY_BR = { 128: 'standard', 320: 'exhigh', 740: 'lossless', 999: 'lossless' };
+
+/**
+ * 网易云登录类业务码 → 对 App 有意义的状态码与文案。
+ *
+ * 上游把「验证码错误」也放在 body.code 里返回（HTTP 200），
+ * 若按通用错误当 502 透传，App 只能提示「服务不可用」。
+ */
+const AUTH_CODE_HINT = {
+  400: { status: 400, message: '手机号或参数不正确' },
+  502: { status: 401, message: '手机号或密码不正确' },
+  503: { status: 400, message: '验证码错误，请重新输入' },
+  509: { status: 429, message: '操作过于频繁，请稍后再试' },
+};
 
 /**
  * 网易云 fee → 统一 payType（0 免费 / 1 会员或付费）
@@ -162,6 +175,91 @@ function createNeteaseProvider({ config, trackIndex }) {
       return result;
     }
 
+    /**
+     * 发送短信验证码。
+     *
+     * 上游参数名是 phone（不是 mobile），国家码默认 86；
+     * 同一号码 60 秒内不可重发，单日有次数上限。
+     */
+    async function sendCode({ mobile, countrycode = '86' }) {
+      const phone = String(mobile || '').replace(/[\s-]/g, '');
+      if (!/^\d{6,15}$/.test(phone)) throw new AppError('手机号格式不正确', 400);
+
+      const body = await client.get('/captcha/sent', {
+        phone,
+        ctcode: String(countrycode),
+        timestamp: Date.now(),
+      }).catch((err) => {
+        const hint = AUTH_CODE_HINT[Number(err?.code)];
+        if (hint) throw new AppError(`验证码发送失败：${hint.message}`, hint.status, { code: err.code });
+        throw err;
+      });
+      if (Number(body?.code) !== 200) {
+        throw new AppError(`验证码发送失败（code ${body?.code}）`, 502, { code: body?.code ?? null });
+      }
+      return {
+        ok: true,
+        // 支持国际号码，长度不定：保留前 3 后 2
+        mobile: phone.replace(/^(\d{3})\d*(\d{2})$/, '$1****$2'),
+        expireSec: 300,
+        resendAfterSec: 60,
+      };
+    }
+
+    /**
+     * 手机号 + 验证码登录。
+     *
+     * 与扫码登录产出同构的 cookie 串；服务端只在有状态部署时落盘。
+     * 上游 code 非 200 时通常是验证码错误（503）或需要人机验证。
+     *
+     * @param {{mobile: string, code: string, countrycode?: string}} params
+     */
+    async function loginCellphone({ mobile, code, countrycode = '86' } = {}) {
+      const phone = String(mobile || '').replace(/[\s-]/g, '');
+      if (!/^\d{6,15}$/.test(phone)) throw new AppError('手机号格式不正确', 400);
+      const captcha = String(code || '').trim();
+      if (!/^\d{4,8}$/.test(captcha)) throw new AppError('验证码格式不正确', 400);
+
+      const resp = await client
+        .request('/login/cellphone', {
+          phone,
+          captcha,
+          countrycode: String(countrycode),
+          timestamp: Date.now(),
+        })
+        .catch((err) => {
+          // 验证码错误等业务码在 client 层已抛成 AppError，这里换成对用户有意义的提示
+          const hint = AUTH_CODE_HINT[Number(err?.code)];
+          if (hint) throw new AppError(hint.message, hint.status, { code: err.code });
+          throw err;
+        });
+      const body = resp.body || {};
+      if (Number(body?.code) !== 200) {
+        const reason = body?.message || body?.msg || `上游返回 code=${body?.code}`;
+        throw new AppError(`手机号登录失败：${reason}`, 401, { code: body?.code ?? null });
+      }
+
+      // 优先用响应头里的 Set-Cookie；部分上游版本只把它拼进 body.cookie
+      const cookie = cookiesToString(resp.cookie) || String(body?.cookie || '').trim();
+      if (!cookie) throw new AppError('手机号登录失败：上游未返回 cookie', 502);
+
+      const profile = body?.profile || body?.account || {};
+      const account = {
+        cookie,
+        userId: profile.userId || body?.account?.id || null,
+        nickname: profile.nickname || null,
+      };
+      if (!stateless) client.saveAccount(account);
+
+      return {
+        status: 4,
+        account: true,
+        userid: account.userId,
+        nickname: account.nickname,
+        cookie,
+      };
+    }
+
     /** 二维码登录：生成（匿名即可，不需要客户端登录态） */
     async function qr() {
       const keyResp = await client.get('/login/qr/key', { timestamp: Date.now() });
@@ -287,7 +385,7 @@ function createNeteaseProvider({ config, trackIndex }) {
       toTrack,
       resolveAudio,
       lyric,
-      auth: { status: () => client.publicAccount, qr, check, logout, verify },
+      auth: { status: () => client.publicAccount, sendCode, loginCellphone, qr, check, logout, verify },
     };
   }
 
@@ -310,6 +408,7 @@ function createNeteaseProvider({ config, trackIndex }) {
     enabled: config.netease.enabled,
     capabilities: {
       login: true,
+      loginModes: ['qr', 'cellphone'],
       takesTrial: true,
       stateless,
       serverAccount: hostClient.hasAccount,

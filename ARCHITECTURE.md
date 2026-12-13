@@ -90,7 +90,7 @@ web/routes → web/http → sdk/index（门面）
 
 | 流程 | 方法 | 说明 |
 |---|---|---|
-| 登录 | `loginQr(id)` / `loginCheck(key, id)` / `vipStatus({cookie,...})` | 扫码→拿 cookie→校验会员；服务端不落盘 |
+| 登录 | `loginQr(id)` / `loginCheck(key, id)` / `sendCode(mobile, id)` / `loginCellphone({...})` / `vipStatus({cookie,...})` | 扫码或手机号验证码→拿 cookie→校验会员；两种方式产出等价 cookie，服务端不落盘 |
 | 搜索 | `search({keywords,page,limit,source}, ctx)` | 多音源交错合并，单源失败降级 |
 | 预热 | `resolveMany(uids, br, ctx)` | 并发≤8，结果按入参顺序返回 |
 | 试听 | `resolve(uid, br, ctx)` | `trial:true` + `trialSec` + 同名免费替代 |
@@ -174,14 +174,23 @@ Provider 不感知模式差异。
 
 ## 账号归属：无状态转发
 
-**服务端不持有任何音源账号。** 酷狗 / 网易云的登录态由客户端扫码获得并长期保存，
-每次请求带上来，服务端用它参与上游签名后立即丢弃。
+**服务端不持有任何音源账号。** 酷狗 / 网易云的登录态由客户端扫码或手机号验证码登录
+获得并长期保存，每次请求带上来，服务端用它参与上游签名后立即丢弃。
 
 ```
-App ──扫码──> 服务端代理 ──> 上游
-      <───── cookie 串（客户端存 Keychain）
+App ──扫码 / 手机号验证码──> 服务端代理 ──> 上游
+      <───── cookie 串（客户端存 Keychain，两种登录方式等价）
 App ──请求 + cookie──> 服务端 ──用该 cookie 签名──> 上游（返回该用户的音质权限）
 ```
+
+手机号登录的实现要点（两个音源差异集中在这一层，宿主无感）：
+
+- 酷狗：复用 `module/captcha_sent.js` + `module/login_cellphone.js`；登录请求必须带
+  设备 MID/GUID/DEV，`dfid` 为占位符时应删除让上游自行生成，否则设备身份可疑
+- 网易云：走内核 `/captcha/sent` + `/login/cellphone`，cookie 只出现在 `Set-Cookie`，
+  因此 `NeteaseClient.request()` 保留响应头（`get()` 会丢掉）
+- 上游把「验证码错误」当业务码返回（酷狗 20020 / 网易云 503），必须翻译成 400，
+  否则 App 只能提示「服务器错误」，用户不知道该重收验证码
 
 关键实现：
 

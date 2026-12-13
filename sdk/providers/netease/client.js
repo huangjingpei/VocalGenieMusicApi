@@ -117,13 +117,26 @@ class NeteaseClient {
   }
 
   /**
-   * 调用上游接口，返回 body。
+   * 调用上游接口，只返回 body。
    *
    * @param {string} route 上游路由，如 `/cloudsearch`、`/song/url/v1`
    * @param {Record<string, any>} [params]
    * @param {{ allowCodes?: number[], ip?: string }} [options]
    */
   async get(route, params = {}, options = {}) {
+    const { body } = await this.request(route, params, options);
+    return body;
+  }
+
+  /**
+   * 调用上游接口，返回 body + Set-Cookie。
+   *
+   * 登录类接口（/login/cellphone、/login/qr/check）的 cookie 只出现在响应头里，
+   * 用 get() 会丢掉，所以单独暴露一个保留 cookie 的入口。
+   *
+   * @returns {Promise<{ body: any, cookie: string[] }>}
+   */
+  async request(route, params = {}, options = {}) {
     const allowCodes = options.allowCodes || [];
     if (this.mode === 'inprocess') {
       return this.getInProcess(route, params, allowCodes, options);
@@ -137,17 +150,19 @@ class NeteaseClient {
     const query = { ...params };
     if (this.cookie) query.cookie = this.cookie;
 
+    let result;
     try {
-      const { body } = await core.call(route, query, {
+      result = await core.call(route, query, {
         ip: options.ip || this.callIp,
       });
-      const code = Number(body?.code);
-      const passable = code === 200 || code === undefined || allowCodes.includes(code);
-      if (!passable) throw new AppError(this.describe(code, body), 502, { code });
-      return body;
     } catch (err) {
       throw this.normalize(err, route);
     }
+    const body = result?.body;
+    const code = Number(body?.code);
+    const passable = code === 200 || code === undefined || allowCodes.includes(code);
+    if (!passable) throw new AppError(this.describe(code, body), 502, { code });
+    return { body, cookie: result?.cookie || [] };
   }
 
   async getOverHttp(route, params, allowCodes) {
@@ -169,7 +184,12 @@ class NeteaseClient {
       const code = Number(json?.code);
       const passable = code === 200 || code === undefined || allowCodes.includes(code);
       if (!passable) throw new AppError(this.describe(code, json), 502, { code });
-      return json;
+      // HTTP 模式下同样保留 Set-Cookie，保证两种模式行为一致
+      const setCookie =
+        typeof resp.headers.getSetCookie === 'function'
+          ? resp.headers.getSetCookie()
+          : [resp.headers.get('set-cookie')].filter(Boolean);
+      return { body: json, cookie: setCookie };
     } catch (err) {
       throw this.normalize(err, route);
     } finally {
@@ -192,4 +212,24 @@ class NeteaseClient {
   }
 }
 
-module.exports = { NeteaseClient };
+/**
+ * 把 Set-Cookie 数组压成请求用的 cookie 串。
+ *
+ * `["MUSIC_U=abc; Path=/; HttpOnly", "__csrf=xyz; Domain=.music.163.com"]`
+ *   -> `"MUSIC_U=abc; __csrf=xyz"`（Path/Domain/HttpOnly 这些属性对上游请求无用）
+ *
+ * @param {string[]|string} list
+ * @returns {string}
+ */
+function cookiesToString(list) {
+  if (!list) return '';
+  const arr = Array.isArray(list) ? list : String(list).split(/,(?=[^,;]+=)/);
+  const pairs = [];
+  for (const raw of arr) {
+    const head = String(raw).split(';')[0].trim();
+    if (head && head.includes('=')) pairs.push(head);
+  }
+  return pairs.join('; ');
+}
+
+module.exports = { NeteaseClient, cookiesToString };

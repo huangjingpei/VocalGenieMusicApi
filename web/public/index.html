@@ -214,6 +214,21 @@
   .btn-ghost:hover { background: rgba(255,255,255,.09); }
   .btn-ghost.danger { color: #ff8a9a; border-color: rgba(255,92,114,.3); }
 
+  /* 手机号登录 */
+  .phone-form { display: flex; flex-direction: column; gap: 10px; }
+  .phone-form input {
+    width: 100%; box-sizing: border-box; background: rgba(255,255,255,.05);
+    border: 1px solid var(--line); color: var(--text); border-radius: 8px;
+    padding: 10px 12px; font-size: 14px; outline: none;
+  }
+  .phone-form input:focus { border-color: rgba(255,122,69,.6); }
+  .phone-row { display: flex; gap: 8px; align-items: stretch; }
+  .phone-row input { flex: 1; }
+  .phone-row .btn-ghost { flex: 0 0 104px; white-space: nowrap; }
+  .phone-row .btn-ghost:disabled { opacity: .55; cursor: not-allowed; }
+  .btn-login.wide { width: 100%; padding: 10px; border-radius: 8px; }
+  .btn-login.wide:disabled { opacity: .6; cursor: not-allowed; }
+
   @media (max-width: 720px) {
     .player-inner { grid-template-columns: 1fr; gap: 10px; padding: 10px 14px; }
     .lyric-btn { justify-self: start; }
@@ -248,8 +263,25 @@
           <button class="seg-btn on" data-source="kugou">酷狗</button>
           <button class="seg-btn" data-source="netease">网易云</button>
         </div>
-        <div id="qrBox" class="qr-box"><div class="qr-loading">二维码加载中…</div></div>
-        <p class="qr-tip" id="qrTip">用酷狗 App 扫码登录，登录后即可播放/下载会员曲目</p>
+        <div class="seg" id="loginModeSeg" style="margin-bottom:14px">
+          <button class="seg-btn on" data-mode="qr">扫码</button>
+          <button class="seg-btn" data-mode="cellphone">手机号</button>
+        </div>
+        <div id="qrPane">
+          <div id="qrBox" class="qr-box"><div class="qr-loading">二维码加载中…</div></div>
+          <p class="qr-tip" id="qrTip">用酷狗 App 扫码登录，登录后即可播放/下载会员曲目</p>
+        </div>
+        <div id="phonePane" style="display:none">
+          <div class="phone-form">
+            <input id="phoneInput" type="tel" inputmode="numeric" maxlength="11" placeholder="手机号" autocomplete="off" />
+            <div class="phone-row">
+              <input id="codeInput" type="tel" inputmode="numeric" maxlength="8" placeholder="短信验证码" autocomplete="off" />
+              <button id="btnSendCode" class="btn-ghost" type="button">获取验证码</button>
+            </div>
+            <button id="btnPhoneLogin" class="btn-login wide" type="button">登录</button>
+            <p class="qr-tip" id="phoneTip">验证码 5 分钟内有效；未注册的手机号会自动注册</p>
+          </div>
+        </div>
       </div>
       <div class="modal-foot">
         <button id="btnRefreshQr" class="btn-ghost" type="button">刷新二维码</button>
@@ -347,6 +379,15 @@
   const btnCloseLogin = $('btnCloseLogin');
   const btnRefreshQr = $('btnRefreshQr');
   const btnLogout = $('btnLogout');
+  // 手机号登录
+  const loginModeSeg = $('loginModeSeg');
+  const qrPane = $('qrPane');
+  const phonePane = $('phonePane');
+  const phoneInput = $('phoneInput');
+  const codeInput = $('codeInput');
+  const btnSendCode = $('btnSendCode');
+  const btnPhoneLogin = $('btnPhoneLogin');
+  const phoneTip = $('phoneTip');
 
   let current = null;      // 当前曲目
   let playingUid = null;    // 正在播放的 uid
@@ -862,18 +903,132 @@
     loginMask.classList.add('show');
     if (btnLogin.classList.contains('on')) {
       // 已登录则只展示状态，并顺手跑一次会员权限自检
+      setLoginMode('qr');
       qrBox.innerHTML = '<div class="qr-loading">当前已登录</div>';
       qrTip.textContent = '如需切换账号，请先退出登录';
       runVerify();
       return;
     }
-    loadQr();
+    if (loginMode === 'cellphone') phoneInput.focus();
+    else loadQr();
   });
-  btnCloseLogin.addEventListener('click', () => { stopPoll(); loginMask.classList.remove('show'); });
+  btnCloseLogin.addEventListener('click', () => {
+    stopPoll(); stopCodeTimer(); loginMask.classList.remove('show');
+  });
   loginMask.addEventListener('click', (e) => {
-    if (e.target === loginMask) { stopPoll(); loginMask.classList.remove('show'); }
+    if (e.target === loginMask) { stopPoll(); stopCodeTimer(); loginMask.classList.remove('show'); }
   });
   btnRefreshQr.addEventListener('click', loadQr);
+
+  // ---------------- 手机号验证码登录 ----------------
+  let loginMode = 'qr';
+  let codeTimer = null;
+
+  function stopCodeTimer() {
+    if (codeTimer) { clearInterval(codeTimer); codeTimer = null; }
+    btnSendCode.disabled = false;
+    btnSendCode.textContent = '获取验证码';
+  }
+
+  function setLoginMode(mode) {
+    loginMode = mode;
+    loginModeSeg.querySelectorAll('.seg-btn').forEach((b) => {
+      b.classList.toggle('on', b.dataset.mode === mode);
+    });
+    qrPane.style.display = mode === 'qr' ? '' : 'none';
+    phonePane.style.display = mode === 'cellphone' ? '' : 'none';
+    btnRefreshQr.style.display = mode === 'qr' ? '' : 'none';
+    if (mode === 'cellphone') {
+      stopPoll();
+      phoneTip.textContent = '验证码 5 分钟内有效；未注册的手机号会自动注册';
+      phoneInput.focus();
+    } else {
+      stopCodeTimer();
+      loadQr();
+    }
+  }
+
+  async function sendCode() {
+    const mobile = phoneInput.value.trim();
+    if (!/^1\d{10}$/.test(mobile) && loginSource === 'kugou') {
+      phoneTip.textContent = '请输入 11 位手机号';
+      return;
+    }
+    if (!/^\d{6,15}$/.test(mobile)) { phoneTip.textContent = '请输入正确的手机号'; return; }
+
+    btnSendCode.disabled = true;
+    try {
+      const r = await api('/api/captcha/sent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: loginSource, mobile }),
+      });
+      phoneTip.textContent = `验证码已发送至 ${r.mobile}，${Math.round(r.expireSec / 60)} 分钟内有效`;
+      let left = r.resendAfterSec || 60;
+      btnSendCode.textContent = `${left}s`;
+      stopCodeTimerPending();
+      codeTimer = setInterval(() => {
+        left -= 1;
+        if (left <= 0) {
+          clearInterval(codeTimer); codeTimer = null;
+          btnSendCode.disabled = false;
+          btnSendCode.textContent = '重新获取';
+        } else {
+          btnSendCode.textContent = `${left}s`;
+        }
+      }, 1000);
+    } catch (err) {
+      phoneTip.textContent = err.message || '发送失败';
+      btnSendCode.disabled = false;
+    }
+  }
+
+  /** 只清定时器，不动按钮文案（发送成功后按钮要显示倒计时） */
+  function stopCodeTimerPending() {
+    if (codeTimer) { clearInterval(codeTimer); codeTimer = null; }
+  }
+
+  async function phoneLogin() {
+    const mobile = phoneInput.value.trim();
+    const code = codeInput.value.trim();
+    if (!mobile) { phoneTip.textContent = '请输入手机号'; return; }
+    if (!/^\d{4,8}$/.test(code)) { phoneTip.textContent = '请输入短信验证码'; return; }
+
+    btnPhoneLogin.disabled = true;
+    btnPhoneLogin.textContent = '登录中…';
+    try {
+      const r = await api('/api/login/cellphone', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: loginSource, mobile, code }),
+      });
+      if (!r.account || !r.cookie) throw new Error('登录失败：未拿到登录凭证');
+      saveProfile(loginSource, { cookie: r.cookie, userid: r.userid, nickname: r.nickname });
+      renderAccount({ account: true, userid: r.userid, nickname: r.nickname });
+      phoneTip.textContent = '登录成功！';
+      toast('登录成功，正在验证会员权限…');
+      stopCodeTimer();
+      setTimeout(() => loginMask.classList.remove('show'), 900);
+      runVerify();
+    } catch (err) {
+      phoneTip.textContent = err.message || '登录失败';
+      toast('登录失败：' + (err.message || '网络错误'), true);
+    } finally {
+      btnPhoneLogin.disabled = false;
+      btnPhoneLogin.textContent = '登录';
+    }
+  }
+
+  loginModeSeg.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.classList.contains('on')) return;
+      setLoginMode(btn.dataset.mode);
+    });
+  });
+  btnSendCode.addEventListener('click', sendCode);
+  btnPhoneLogin.addEventListener('click', phoneLogin);
+  codeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') phoneLogin(); });
+
   loginSeg.querySelectorAll('.seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (btn.classList.contains('on')) return;
@@ -881,11 +1036,15 @@
       btn.classList.add('on');
       loginSource = btn.dataset.source;
       refreshAccount();
-      // 已登录的账号直接展示状态，未登录才拉二维码
+      // 已登录的账号直接展示状态，未登录才按当前登录方式继续
       if (btnLogin.classList.contains('on') && loginSource === 'kugou') {
         qrBox.innerHTML = '<div class="qr-loading">当前已登录</div>';
         qrTip.textContent = '如需切换账号，请先退出登录';
         runVerify();
+      } else if (loginMode === 'cellphone') {
+        // 换音源不打断手机号输入，只重置提示
+        phoneTip.textContent = '验证码 5 分钟内有效；未注册的手机号会自动注册';
+        stopCodeTimer();
       } else {
         loadQr();
       }

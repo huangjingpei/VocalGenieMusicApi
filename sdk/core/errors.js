@@ -34,7 +34,9 @@ function describeError(err) {
     (body && (body.errmsg || body.error_msg || body.message)) ||
     (err && err.message) ||
     '上游请求失败';
-  const code = body ? (body.error_code ?? body.errcode) : null;
+  // 上游 reject 的原始 answer 把码值放在 body；已经包装成 AppError 的放在 .code。
+  // 两处都要看，否则上层拿到的 code 恒为 null，排查时丢失上游信息。
+  const code = (body && (body.error_code ?? body.errcode)) ?? (err && err.code) ?? null;
   return { message: String(message), code: code ?? null };
 }
 

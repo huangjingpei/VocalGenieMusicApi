@@ -1,23 +1,153 @@
 'use strict';
 
 /**
- * 酷狗账号能力：扫码登录、会员状态、权限自检。
+ * 酷狗账号能力：扫码登录、手机号验证码登录、会员状态、权限自检。
  *
- * 扫码登录流程：
- *   1) qr()     获取二维码 key + base64 图片
- *   2) check()  前端轮询；status=4 表示已确认，落盘 token/userid
- *   3) logout() 清除凭证
+ * 两种登录方式产出完全相同的登录态（token + userid），客户端拿到 cookie 串即可：
+ *
+ *   扫码：  qr() -> check() 轮询 -> status=4 拿 cookie
+ *   手机号：sendCode(mobile) -> loginCellphone({mobile, code}) 拿 cookie
+ *
+ * 服务端不保存任何账号（无状态部署下 persist=false）。
  */
 
 const loginQrKeyMod = require('../../../module/login_qr_key');
 const loginQrCheckMod = require('../../../module/login_qr_check');
+const loginCellphoneMod = require('../../../module/login_cellphone');
+const captchaSentMod = require('../../../module/captcha_sent');
+const userDetailMod = require('../../../module/user_detail');
 const userVipDetailMod = require('../../../module/user_vip_detail');
 
-const { AppError } = require('../../core/errors');
+const { AppError, describeError } = require('../../core/errors');
+
+/** 中国大陆手机号：11 位、1 开头 */
+const MOBILE_RE = /^1\d{10}$/;
+
+/**
+ * 酷狗登录错误码 → 对 App 有意义的提示与状态码。
+ *
+ * 上游把「验证码失效」也放进 error_code，直接透传会变成 502，
+ * App 只能提示「服务器错误」，用户不知道要重新收验证码。
+ * 码值含义见 docs/ERRORCODES.md。
+ */
+const LOGIN_CODE_HINT = {
+  20017: { status: 401, message: '登录态已失效，请重新登录' },
+  20018: { status: 401, message: '登录态已失效，请重新登录' },
+  20020: { status: 400, message: '验证码已失效，请重新获取' },
+};
+
+/** 把上游抛出的原始 answer（含 body.error_code）翻译成 AppError */
+function toLoginError(err, fallbackMessage) {
+  // 上游 reject 的不是 Error 实例，用 describeError 统一取文案与码值
+  const { message, code } = describeError(err);
+  const hint = LOGIN_CODE_HINT[Number(code)];
+  if (hint) return new AppError(hint.message, hint.status, { code });
+  // 已经是业务错误（如手机号/验证码格式校验）时原样抛出，不要套两层前缀
+  if (err instanceof AppError) return err;
+  return new AppError(`${fallbackMessage}${message ? `：${message}` : ''}`, 502, { code });
+}
 
 function createKugouAuth({ session, call, resolveAudio, trackIndex }) {
   function status() {
     return session.publicAccount;
+  }
+
+  /** 校验手机号，避免把明显不合法的号码打到上游（会被风控计数） */
+  function requireMobile(mobile) {
+    const text = String(mobile || '').trim();
+    if (!MOBILE_RE.test(text)) throw new AppError('手机号格式不正确（需 11 位大陆号码）', 400);
+    return text;
+  }
+
+  /**
+   * 发送短信验证码。
+   *
+   * 上游要求带设备 MID，否则同一 IP 会被判为异常设备；
+   * 验证码有效期 5 分钟，60 秒内不可重复发送。
+   */
+  async function sendCode({ mobile }) {
+    const text = requireMobile(mobile);
+    let resp;
+    try {
+      resp = await captchaSentMod({ mobile: text, cookie: session.cookie }, call);
+    } catch (err) {
+      throw toLoginError(err, '验证码发送失败');
+    }
+    const body = resp?.body || {};
+    const ok = Number(body.status) === 1 || Number(body.error_code) === 0;
+    if (!ok) {
+      throw new AppError(`验证码发送失败：${body.error || body.msg || body.error_code || '上游拒绝'}`, 502, {
+        code: body.error_code || null,
+      });
+    }
+    return {
+      ok: true,
+      // 日志/回显只给脱敏号：保持前 3 后 4，中间不落明文
+      mobile: text.replace(/^(\d{3})\d{4}(\d{4})$/, '$1****$2'),
+      expireSec: 300,
+      resendAfterSec: 60,
+    };
+  }
+
+  /**
+   * 手机号 + 验证码登录。
+   *
+   * 成功时返回与扫码登录同构的结果：cookie 串交给客户端保存，服务端不留痕迹。
+   * 注意：上游对该接口有频控，登录态还有效时不要重复调用。
+   *
+   * @param {{mobile: string, code: string, userid?: string|number}} params
+   */
+  async function loginCellphone({ mobile, code, userid } = {}) {
+    const text = requireMobile(mobile);
+    const captcha = String(code || '').trim();
+    if (!/^\d{4,8}$/.test(captcha)) throw new AppError('验证码格式不正确', 400);
+
+    // dfid 为空时不要传 '-'，否则上游会把它当成真实设备标识；
+    // 留给 login_cellphone 自己生成随机值。
+    const cookie = { ...session.cookie };
+    if (!cookie.dfid || cookie.dfid === '-') delete cookie.dfid;
+
+    const resp = await loginCellphoneMod({ mobile: text, code: captcha, userid, cookie }, call).catch(
+      (err) => {
+        throw toLoginError(err, '手机号登录失败');
+      }
+    );
+    const body = resp?.body || {};
+    const data = body.data || {};
+
+    if (Number(body.status) !== 1) {
+      // 常见：验证码错误 / 过期、账号被风控、需要额外验证
+      const reason = body.error || body.msg || data.error || `上游返回 status=${body.status}`;
+      throw new AppError(`手机号登录失败：${reason}`, 401, { code: body.error_code || null });
+    }
+    if (!data.token || !data.userid) {
+      throw new AppError('手机号登录失败：上游未返回 token/userid', 502);
+    }
+
+    const account = { token: String(data.token), userid: Number(data.userid) };
+    // 上游在 Set-Cookie 里回传 t1/vip_type 等，账号相关的只保留 token/userid（与扫码一致）
+
+    // 用登录后的凭证查昵称；失败不影响登录结果
+    try {
+      const info = await userDetailMod({ cookie: { ...cookie, ...account } }, call);
+      const detail = info?.body?.data || {};
+      const nickname = detail.nickname || detail.nick_name || detail.username || '';
+      if (nickname) account.nickname = String(nickname);
+    } catch {
+      /* 昵称拿不到不影响登录 */
+    }
+
+    // 登录态归客户端所有：先预览导出 cookie 串，再决定是否落盘
+    const cookieString = session.previewCookie(account);
+    if (session.persist) session.save(account);
+
+    return {
+      status: 4,
+      account: true,
+      userid: account.userid,
+      nickname: account.nickname || null,
+      cookie: cookieString,
+    };
   }
 
   async function qr() {
@@ -132,7 +262,7 @@ function createKugouAuth({ session, call, resolveAudio, trackIndex }) {
     return result;
   }
 
-  return { status, qr, check, logout, verify };
+  return { status, sendCode, loginCellphone, qr, check, logout, verify };
 }
 
 module.exports = { createKugouAuth };
