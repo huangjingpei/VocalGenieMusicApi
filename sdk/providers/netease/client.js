@@ -65,6 +65,7 @@ function mergeCookies(...parts) {
  * 设备身份不是账号凭证，进程内复用即可，绝不落盘。
  */
 let deviceProfile = null;
+let deviceInitPromise = null;
 
 class NeteaseClient {
   /**
@@ -181,26 +182,32 @@ class NeteaseClient {
   async ensureDevice() {
     if (this.mode !== 'inprocess') return null;
     if (deviceProfile) return deviceProfile;
+    if (deviceInitPromise) return deviceInitPromise;
 
     const core = require('./core');
-    try {
-      const { body, cookie } = await core.call(
-        '/register/anonimous',
-        { timestamp: Date.now() },
-        { ip: this.callIp }
-      );
-      const deviceId = global.deviceId;
-      if (Number(body?.code) !== 200 || !deviceId) return null;
-      deviceProfile = {
-        deviceId: String(deviceId),
-        cookie: sanitizeNeteaseCookie((cookie || []).join('; ')),
-      };
-      return deviceProfile;
-    } catch (err) {
-      // 设备登记失败不应让登录直接失败：退回「无设备身份」的旧行为
-      console.warn('[netease] 匿名设备登记失败:', err.message);
-      return null;
-    }
+    deviceInitPromise = (async () => {
+      try {
+        const { body, cookie } = await core.call(
+          '/register/anonimous',
+          { timestamp: Date.now() },
+          { ip: this.callIp }
+        );
+        const deviceId = global.deviceId;
+        if (Number(body?.code) !== 200 || !deviceId) return null;
+        deviceProfile = {
+          deviceId: String(deviceId),
+          cookie: sanitizeNeteaseCookie((cookie || []).join('; ')),
+        };
+        return deviceProfile;
+      } catch (err) {
+        // 设备登记失败不应让登录直接失败：退回「无设备身份」的旧行为
+        console.warn('[netease] 匿名设备登记失败:', err.message);
+        return null;
+      } finally {
+        deviceInitPromise = null;
+      }
+    })();
+    return deviceInitPromise;
   }
 
   /**

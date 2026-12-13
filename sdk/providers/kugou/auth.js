@@ -31,19 +31,61 @@ const MOBILE_RE = /^1\d{10}$/;
  * 码值含义见 docs/ERRORCODES.md。
  */
 const LOGIN_CODE_HINT = {
+  20006: { status: 502, message: '酷狗接口签名验证失败，请稍后重试' },
+  20010: { status: 400, message: '请求参数异常，请检查手机号或重试' },
+  20014: { status: 429, message: '当前网络环境登录次数过多，请更换网络或稍后重试' },
+  20015: { status: 429, message: '验证码发送次数过多，请明天重试' },
   20017: { status: 401, message: '登录态已失效，请重新登录' },
   20018: { status: 401, message: '登录态已失效，请重新登录' },
   20020: { status: 400, message: '验证码已失效，请重新获取' },
+  20021: { status: 400, message: '验证码错误，请重新输入' },
+  20028: { status: 403, message: '触发酷狗安全验证（操作频繁或风控），请稍后或更换网络重试' },
+  30704: { status: 502, message: '酷狗提示当前网络环境不佳，请稍后再试' },
+  30705: { status: 502, message: '酷狗提示当前网络环境不佳，请稍后再试' },
+  30706: { status: 429, message: '登录失败次数过多，请明天重试' },
+  30799: { status: 429, message: '该手机号今日操作次数已达上限，请明天再试' },
+  34105: { status: 403, message: '该酷狗账号已被冻结' },
+  34139: { status: 403, message: '触发酷狗安全验证，请稍后或更换网络重试' },
+  34175: { status: 400, message: '该手机号绑定了多个酷狗账号，请在下方填写对应 UserID 后重新登录' },
+  34182: { status: 400, message: '验证码错误或已失效，请重新获取' },
 };
+
+/** 酷狗 34175 一号多绑时，尝试从上游响应体摘出可选账号列表（userid / nickname） */
+function extractMultiAccounts(err) {
+  const raw = err?.body?.data;
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.info) ? raw.info : [];
+  return list
+    .map((item) => ({
+      userid: item?.userid ?? item?.user_id ?? null,
+      nickname: item?.nickname || item?.username || '',
+    }))
+    .filter((item) => item.userid != null);
+}
 
 /** 把上游抛出的原始 answer（含 body.error_code）翻译成 AppError */
 function toLoginError(err, fallbackMessage) {
   // 上游 reject 的不是 Error 实例，用 describeError 统一取文案与码值
   const { message, code } = describeError(err);
-  const hint = LOGIN_CODE_HINT[Number(code)];
-  if (hint) return new AppError(hint.message, hint.status, { code });
+  const numCode = Number(code);
+  const hint = LOGIN_CODE_HINT[numCode];
+  if (hint) {
+    if (numCode === 34175) {
+      const accounts = extractMultiAccounts(err);
+      const suffix = accounts.length
+        ? `（可选 UserID：${accounts.map((a) => (a.nickname ? `${a.userid}[${a.nickname}]` : String(a.userid))).join('、')}）`
+        : '';
+      return new AppError(`${hint.message}${suffix}`, hint.status, { code, meta: accounts.length ? { accounts } : undefined });
+    }
+    return new AppError(hint.message, hint.status, { code });
+  }
   // 已经是业务错误（如手机号/验证码格式校验）时原样抛出，不要套两层前缀
   if (err instanceof AppError) return err;
+  console.warn('[kugou/auth] upstream error:', {
+    code,
+    status: err?.status,
+    bodyKeys: err?.body && typeof err.body === 'object' ? Object.keys(err.body) : typeof err?.body,
+    message,
+  });
   return new AppError(`${fallbackMessage}${message ? `：${message}` : ''}`, 502, { code });
 }
 

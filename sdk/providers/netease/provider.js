@@ -247,7 +247,12 @@ function createNeteaseProvider({ config, trackIndex }) {
         timestamp: Date.now(),
       }, { cookie: deviceCookie }).catch((err) => {
         const mapped = toAuthError(err);
-        if (mapped) throw new AppError(`验证码发送失败：${mapped.message}`, mapped.status, { code: Number(err.code) });
+        if (mapped) {
+          throw new AppError(`验证码发送失败：${mapped.message}`, mapped.status, {
+            code: Number(err.code),
+            ...(mapped.risk ? { risk: mapped.risk } : {}),
+          });
+        }
         throw err;
       });
       if (Number(body?.code) !== 200) {
@@ -332,7 +337,7 @@ function createNeteaseProvider({ config, trackIndex }) {
     async function loginPassword({ username, password } = {}) {
       const name = String(username || '').trim();
       const pwd = String(password || '');
-      if (!name) throw new AppError('请输入网易云账号（邮箱或手机号）', 400);
+      if (!name) throw new AppError('请输入网易云邮箱账号', 400);
       if (pwd.length < 6) throw new AppError('密码长度不足', 400);
 
       const deviceCookie = await client.cookieWithDevice();
@@ -528,7 +533,7 @@ function createNeteaseProvider({ config, trackIndex }) {
     enabled: config.netease.enabled,
     capabilities: {
       login: true,
-      loginModes: ['qr', 'cellphone'],
+      loginModes: ['qr', 'cellphone', 'password'],
       takesTrial: true,
       stateless,
       serverAccount: hostClient.hasAccount,

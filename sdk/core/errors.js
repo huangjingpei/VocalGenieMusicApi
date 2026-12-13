@@ -38,13 +38,28 @@ class AppError extends Error {
 /** 从任意错误中提取可展示文案与上游错误码 */
 function describeError(err) {
   const body = err && err.body;
+  const code = (body && (body.error_code ?? body.errcode ?? body.code)) ?? (err && err.code) ?? null;
+
+  // 酷狗上游常把错误文案放在 body.error / body.data(字符串) / body.data.error / body.msg(字符串或 Error 实例)
+  const msgFromBodyMsg =
+    body && typeof body.msg === 'string'
+      ? body.msg
+      : body && body.msg && typeof body.msg.message === 'string'
+        ? body.msg.message
+        : '';
+  const msgFromData =
+    body && typeof body.data === 'string'
+      ? body.data
+      : body && body.data && typeof body.data === 'object'
+        ? body.data.error || body.data.errmsg || body.data.msg || ''
+        : '';
+
   const message =
-    (body && (body.errmsg || body.error_msg || body.message)) ||
+    (body && (body.errmsg || body.error_msg || body.error || body.message)) ||
+    msgFromData ||
+    msgFromBodyMsg ||
     (err && err.message) ||
-    '上游请求失败';
-  // 上游 reject 的原始 answer 把码值放在 body；已经包装成 AppError 的放在 .code。
-  // 两处都要看，否则上层拿到的 code 恒为 null，排查时丢失上游信息。
-  const code = (body && (body.error_code ?? body.errcode)) ?? (err && err.code) ?? null;
+    (code != null ? `上游返回错误码 ${code}` : '上游请求失败');
   return { message: String(message), code: code ?? null };
 }
 
@@ -70,6 +85,7 @@ function buildRisk(upstream) {
     return null; // 非绝对地址一律忽略，避免把脏数据透给客户端
   }
   if (!/^https:$/.test(parsed.protocol)) return null;
+  if (!/(^|\.)163\.com$|(^|\.)126\.net$/i.test(parsed.hostname)) return null;
 
   let type = 'human-verify';
   let hint = '该账号需要完成网易云的安全验证后才能登录';
