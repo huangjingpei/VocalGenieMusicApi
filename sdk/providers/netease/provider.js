@@ -282,8 +282,9 @@ function createNeteaseProvider({ config, trackIndex }) {
         throw new AppError(`手机号登录失败：${reason}`, 401, { code: body?.code ?? null });
       }
 
-      // 优先用响应头里的 Set-Cookie；部分上游版本只把它拼进 body.cookie
-      const cookie = cookiesToString(resp.cookie) || String(body?.cookie || '').trim();
+      // 优先用响应头里的 Set-Cookie；部分上游版本只把它拼进 body.cookie，统一清洗属性段
+      const rawCookie = cookiesToString(resp.cookie) || String(body?.cookie || '').trim();
+      const cookie = sanitizeNeteaseCookie(rawCookie) || rawCookie;
       if (!cookie) throw new AppError('手机号登录失败：上游未返回 cookie', 502);
 
       const profile = body?.profile || body?.account || {};
