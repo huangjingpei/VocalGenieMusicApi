@@ -18,7 +18,7 @@
 const crypto = require('node:crypto');
 
 const { TtlCache } = require('../../core/cache');
-const { AppError } = require('../../core/errors');
+const { AppError, buildRisk } = require('../../core/errors');
 const { guessExt } = require('../../core/text');
 const { NeteaseClient, cookiesToString, sanitizeNeteaseCookie } = require('./client');
 
@@ -61,7 +61,15 @@ const AUTH_CODE_HINT = {
 function toAuthError(err) {
   const code = Number(err && err.code);
   const hint = AUTH_CODE_HINT[code];
-  return hint ? new AppError(hint.message, hint.status, { code }) : null;
+  if (!hint) return null;
+
+  // 风控类错误是可恢复的：上游给了 redirectUrl，就把它做成可执行的风险处置，
+  // 客户端在 WebView 里完成验证后重试即可，不需要用户自己去找入口。
+  const risk = buildRisk(err && err.meta && err.meta.upstream);
+  if (risk) {
+    return new AppError(risk.hint, hint.status, { code, risk });
+  }
+  return new AppError(hint.message, hint.status, { code });
 }
 
 /**

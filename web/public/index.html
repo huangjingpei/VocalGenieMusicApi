@@ -213,6 +213,14 @@
   }
   .btn-ghost:hover { background: rgba(255,255,255,.09); }
   .btn-ghost.danger { color: #ff8a9a; border-color: rgba(255,92,114,.3); }
+  .risk-box {
+    margin-top: 14px; padding: 12px 14px; border-radius: 12px;
+    background: rgba(255,167,66,.08); border: 1px solid rgba(255,167,66,.28);
+  }
+  .risk-title { margin: 0 0 6px; font-size: 13px; font-weight: 600; color: #ffc46b; }
+  .risk-hint { margin: 0 0 10px; font-size: 12px; line-height: 1.6; color: var(--fg-dim, #9aa0aa); }
+  .risk-actions { display: flex; gap: 10px; }
+  .risk-actions button { flex: 1; }
 
   /* 手机号登录 */
   .phone-form { display: flex; flex-direction: column; gap: 10px; }
@@ -280,6 +288,14 @@
             </div>
             <button id="btnPhoneLogin" class="btn-login wide" type="button">登录</button>
             <p class="qr-tip" id="phoneTip">验证码 5 分钟内有效；未注册的手机号会自动注册</p>
+            <div id="riskBox" class="risk-box" style="display:none">
+              <p class="risk-title" id="riskTitle">该账号需要完成安全验证</p>
+              <p class="risk-hint" id="riskHint"></p>
+              <div class="risk-actions">
+                <button id="btnOpenVerify" class="btn-login" type="button">打开验证页</button>
+                <button id="btnRiskDone" class="btn-ghost" type="button">已完成验证，重新发码</button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -388,6 +404,10 @@
   const btnSendCode = $('btnSendCode');
   const btnPhoneLogin = $('btnPhoneLogin');
   const phoneTip = $('phoneTip');
+  const riskBox = $('riskBox');
+  const riskHint = $('riskHint');
+  const btnOpenVerify = $('btnOpenVerify');
+  const btnRiskDone = $('btnRiskDone');
 
   let current = null;      // 当前曲目
   let playingUid = null;    // 正在播放的 uid
@@ -462,7 +482,13 @@
     const text = await res.text();
     let data;
     try { data = JSON.parse(text); } catch { data = { error: text }; }
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (!res.ok) {
+      // 错误也要带上响应体：/login/* 会在 4xx 里下发 risk（人机验证入口）
+      const e = new Error(data.error || `HTTP ${res.status}`);
+      e.status = res.status;
+      e.data = data;
+      throw e;
+    }
     return data;
   }
 
@@ -986,6 +1012,40 @@
     if (codeTimer) { clearInterval(codeTimer); codeTimer = null; }
   }
 
+  // ---------------- 风控处置（人机验证 / 号码归属验证） ----------------
+
+  /** 当前待处理的风险入口；null 表示当前无风险 */
+  let pendingRisk = null;
+
+  function showRisk(risk) {
+    if (!risk || !risk.verifyUrl) { clearRisk(); return; }
+    pendingRisk = risk;
+    riskHint.textContent = risk.hint || '该账号需要先完成网易云的安全验证';
+    riskBox.style.display = '';
+  }
+
+  function clearRisk() {
+    pendingRisk = null;
+    riskBox.style.display = 'none';
+    riskHint.textContent = '';
+  }
+
+  btnOpenVerify.addEventListener('click', () => {
+    if (!pendingRisk) return;
+    // 用新窗口而不是内嵌 iframe：验证页会做跳转与跨域，iframe 里多半白屏
+    window.open(pendingRisk.verifyUrl, '_blank', 'noopener');
+    phoneTip.textContent = '已打开验证页，完成后回来点「已完成验证，重新发码」';
+  });
+
+  btnRiskDone.addEventListener('click', async () => {
+    // 网易云「先验码、再判风控」，所以没有真实验证码就无法判断风险是否解除。
+    // 这里不做伪探测：直接重新发码，让用户用新码登录——成功即证明已解除，
+    // 若仍被拦，登录响应会再次带回 risk，形成闭环。
+    clearRisk();
+    toast('正在重新发送验证码，请用新码登录');
+    await sendCode();
+  });
+
   async function phoneLogin() {
     const mobile = phoneInput.value.trim();
     const code = codeInput.value.trim();
@@ -994,6 +1054,7 @@
 
     btnPhoneLogin.disabled = true;
     btnPhoneLogin.textContent = '登录中…';
+    clearRisk();
     try {
       const r = await api('/api/login/cellphone', {
         method: 'POST',
@@ -1009,8 +1070,17 @@
       setTimeout(() => loginMask.classList.remove('show'), 900);
       runVerify();
     } catch (err) {
-      phoneTip.textContent = err.message || '登录失败';
-      toast('登录失败：' + (err.message || '网络错误'), true);
+      const risk = err && err.data && err.data.risk;
+      if (risk && risk.verifyUrl) {
+        // 上游要求人机验证：不算「失败」，而是需要用户多做一步
+        showRisk(risk);
+        phoneTip.textContent = risk.hint || '该账号需要完成安全验证';
+        toast('需要先完成安全验证', true);
+      } else {
+        clearRisk();
+        phoneTip.textContent = err.message || '登录失败';
+        toast('登录失败：' + (err.message || '网络错误'), true);
+      }
     } finally {
       btnPhoneLogin.disabled = false;
       btnPhoneLogin.textContent = '登录';

@@ -28,7 +28,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { AppError } = require('../../core/errors');
+const { AppError, pickUpstream } = require('../../core/errors');
 
 const VENDOR_DIR = path.join(__dirname, '..', '..', 'vendor', 'netease');
 const MODULE_DIR = path.join(VENDOR_DIR, 'module');
@@ -178,6 +178,8 @@ async function call(route, query = {}, options = {}) {
     const msg = body?.message || body?.msg || `上游返回 ${status}`;
     throw new AppError(`网易云返回错误（${msg}）`, status >= 400 && status < 600 ? status : 502, {
       code: body?.code ?? status,
+      // 保留上游关键字段：风控类错误要靠 redirectUrl 生成可执行的验证入口
+      meta: { upstream: pickUpstream(body) },
     });
   }
 

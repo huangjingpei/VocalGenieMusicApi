@@ -17,7 +17,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { AppError } = require('../../core/errors');
+const { AppError, pickUpstream } = require('../../core/errors');
 
 /** Set-Cookie 属性名（清洗给客户端/Header 传输时剔除，避免冗长与解析异常） */
 const SET_COOKIE_ATTRS = new Set([
@@ -263,7 +263,13 @@ class NeteaseClient {
     const hasCode = body && body.code !== undefined && body.code !== null;
     const code = hasCode ? Number(body.code) : 200;
     const passable = !hasCode || code === 200 || allowCodes.includes(code);
-    if (!passable) throw new AppError(this.describe(code, body), 502, { code });
+    if (!passable) {
+      throw new AppError(this.describe(code, body), 502, {
+        code,
+        // 只摘录排查与处置需要的字段，避免把整包响应塞进错误对象
+        meta: { upstream: pickUpstream(body) },
+      });
+    }
     return { body, cookie: result?.cookie || [] };
   }
 
@@ -287,7 +293,12 @@ class NeteaseClient {
       const hasCode = json && json.code !== undefined && json.code !== null;
       const code = hasCode ? Number(json.code) : 200;
       const passable = !hasCode || code === 200 || allowCodes.includes(code);
-      if (!passable) throw new AppError(this.describe(code, json), 502, { code });
+      if (!passable) {
+        throw new AppError(this.describe(code, json), 502, {
+          code,
+          meta: { upstream: pickUpstream(json) },
+        });
+      }
       // HTTP 模式下同样保留 Set-Cookie，保证两种模式行为一致
       const setCookie =
         typeof resp.headers.getSetCookie === 'function'
