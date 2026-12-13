@@ -1,0 +1,198 @@
+'use strict';
+
+/**
+ * 网易云客户端（双模式）。
+ *
+ * - `inprocess`（默认）：直接调用 sdk/vendor/netease 里的上游模块，无 HTTP 往返。
+ * - `http`：请求独立的 NeteaseCloudMusicApi 进程（兼容旧部署 / 对比排查）。
+ *
+ * 两种模式对上层暴露同一个 `get(route, params, options)`，Provider 无需感知。
+ *
+ * 职责：
+ *  - cookie 注入与持久化（二维码登录成功后落盘，重启自动恢复）
+ *  - 错误归一（AppError + 上游 code）
+ *  - 特定业务码透传（登录轮询 800/801/802 不是错误）
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+
+const { AppError } = require('../../core/errors');
+
+/** 网易云业务码里「不是错误」的那些（登录轮询、需要登录等） */
+const DEFAULT_PASS_CODES = [201, 302, 400, 502, 800, 801, 802, 803];
+
+class NeteaseClient {
+  /**
+   * @param {object} config
+   * @param {{raw?: string, loadFromDisk?: boolean, persist?: boolean}} [options]
+   *   raw           客户端带来的 cookie 串（无状态模式，用完即弃）
+   *   loadFromDisk  false 时不读 netease-account.json（服务端不持有账号）
+   *   persist       是否允许落盘；无状态模式强制 false
+   */
+  constructor(config, options = {}) {
+    this.config = config.netease;
+    this.mode = this.config.mode === 'http' ? 'http' : 'inprocess';
+    this.baseUrl = this.config.baseUrl;
+    this.timeoutMs = this.config.timeoutMs;
+    this.callIp = this.config.callIp;
+    this.accountFile = path.join(config.paths.data, 'netease-account.json');
+
+    if (options.raw) {
+      this.stateless = true;
+      this.persist = false;
+      this.account = { cookie: String(options.raw).trim() };
+      return;
+    }
+
+    this.stateless = false;
+    this.persist = options.persist !== false;
+    this.account = options.loadFromDisk === false ? this.loadEnv() : this.loadAccount();
+  }
+
+  /** 只认环境变量（服务端不持有账号时使用） */
+  loadEnv() {
+    const fromEnv = process.env.NETEASE_COOKIE;
+    return fromEnv ? { cookie: String(fromEnv).trim() } : {};
+  }
+
+  loadAccount() {
+    const fromEnv = process.env.NETEASE_COOKIE;
+    if (fromEnv) return { cookie: String(fromEnv).trim() };
+    try {
+      const saved = JSON.parse(fs.readFileSync(this.accountFile, 'utf8'));
+      if (saved && saved.cookie) return saved;
+    } catch {
+      /* 未登录 */
+    }
+    return {};
+  }
+
+  /** 导出可交给客户端保存的 cookie 串 */
+  exportCookie() {
+    return this.account.cookie || '';
+  }
+
+  /** 由客户端 cookie 构造无状态客户端 */
+  static fromCookie(config, raw) {
+    if (!String(raw || '').trim()) {
+      throw new AppError('网易云登录态无效（缺少 cookie），请重新登录', 401);
+    }
+    return new NeteaseClient(config, { raw });
+  }
+
+  get cookie() {
+    return this.account.cookie || '';
+  }
+
+  get hasAccount() {
+    return Boolean(this.account.cookie);
+  }
+
+  get publicAccount() {
+    return {
+      account: this.hasAccount,
+      userid: this.account.userId || null,
+      nickname: this.account.nickname || null,
+      mode: this.mode,
+    };
+  }
+
+  saveAccount(account) {
+    this.account = { ...this.account, ...account };
+    if (!this.persist) return this.account;
+    try {
+      fs.writeFileSync(this.accountFile, JSON.stringify(this.account, null, 2), 'utf8');
+    } catch (err) {
+      console.warn('[netease] 凭证落盘失败:', err.message);
+    }
+    return this.account;
+  }
+
+  clearAccount() {
+    this.account = {};
+    if (!this.persist) return;
+    try {
+      fs.unlinkSync(this.accountFile);
+    } catch {
+      /* 不存在 */
+    }
+  }
+
+  /**
+   * 调用上游接口，返回 body。
+   *
+   * @param {string} route 上游路由，如 `/cloudsearch`、`/song/url/v1`
+   * @param {Record<string, any>} [params]
+   * @param {{ allowCodes?: number[], ip?: string }} [options]
+   */
+  async get(route, params = {}, options = {}) {
+    const allowCodes = options.allowCodes || [];
+    if (this.mode === 'inprocess') {
+      return this.getInProcess(route, params, allowCodes, options);
+    }
+    return this.getOverHttp(route, params, allowCodes);
+  }
+
+  async getInProcess(route, params, allowCodes, options) {
+    // 延迟 require：未启用网易云时完全不初始化 vendor
+    const core = require('./core');
+    const query = { ...params };
+    if (this.cookie) query.cookie = this.cookie;
+
+    try {
+      const { body } = await core.call(route, query, {
+        ip: options.ip || this.callIp,
+      });
+      const code = Number(body?.code);
+      const passable = code === 200 || code === undefined || allowCodes.includes(code);
+      if (!passable) throw new AppError(this.describe(code, body), 502, { code });
+      return body;
+    } catch (err) {
+      throw this.normalize(err, route);
+    }
+  }
+
+  async getOverHttp(route, params, allowCodes) {
+    const url = new URL(this.baseUrl + route);
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
+    }
+    if (this.callIp) url.searchParams.set('realIP', this.callIp);
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const headers = { 'User-Agent': 'Mozilla/5.0' };
+    headers.Cookie = this.cookie || `NMTID=00O${Date.now()}`;
+
+    try {
+      const resp = await fetch(url, { headers, signal: controller.signal });
+      if (!resp.ok) throw new AppError(`网易云接口响应 ${resp.status}`, 502);
+      const json = await resp.json();
+      const code = Number(json?.code);
+      const passable = code === 200 || code === undefined || allowCodes.includes(code);
+      if (!passable) throw new AppError(this.describe(code, json), 502, { code });
+      return json;
+    } catch (err) {
+      throw this.normalize(err, route);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  describe(code, body) {
+    const msg = body?.message || body?.msg || '';
+    return `网易云返回错误（code ${code}${msg ? '：' + msg : ''}）`;
+  }
+
+  normalize(err, route) {
+    if (err instanceof AppError) return err;
+    if (err?.name === 'AbortError') return new AppError('网易云接口超时', 504);
+    return new AppError(`网易云接口不可用：${err?.message || err}（${route}）`, 502, {
+      cause: err,
+      code: 'NETEASE_CALL_FAILED',
+    });
+  }
+}
+
+module.exports = { NeteaseClient, DEFAULT_PASS_CODES };

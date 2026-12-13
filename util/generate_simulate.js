@@ -21,7 +21,7 @@
  * @requires ./util - 工具函数（randomString）
  */
 
-const { randomString } = require('./util');
+const { randomString, generateWebGLHash } = require('./util');
 
 const CryptoJS = require('crypto-js');
 const forge = require('node-forge');

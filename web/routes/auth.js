@@ -1,0 +1,144 @@
+'use strict';
+
+/**
+ * 登录路由（无状态）。
+ *
+ * 核心约定：**服务端不持有任何音源账号**。
+ * 扫码成功后，登录态（cookie 串）原样返回给 App，由 App 保存到
+ * Keychain / Keystore，后续请求再带回来。
+ *
+ * 三种携带方式（由 /api/session 换短令牌是最省事的一种，适合播放器 URL）：
+ *   X-Kugou-Cookie / X-Netease-Cookie   直接带完整 cookie
+ *   ?kc= / ?nc=                           base64 后的 cookie（播放器只能拼 URL 时用）
+ *   ?ks= / Bearer <token>                 短令牌（内存 30 分钟，重启即失效）
+ *
+ * 统一状态码：0 二维码过期 / 1 待扫码 / 2 待确认 / 4 登录成功
+ */
+
+const express = require('express');
+const { asyncRoute } = require('../http/wrap');
+const { readLoginContext } = require('../http/login-ctx');
+const { AppError } = require('../../sdk/core/errors');
+
+const SOURCES = new Set(['kugou', 'netease']);
+
+function pickSource(raw, registry) {
+  const id = String(raw || '').trim();
+  if (id && SOURCES.has(id)) return id;
+  const fallback = registry.describe().find((s) => s.capabilities?.login);
+  if (!fallback) throw new AppError('没有支持登录的音源', 503);
+  return fallback.id;
+}
+
+function createAuthRoutes({ sdk, store }) {
+  const router = express.Router();
+  const { registry } = sdk;
+
+  /**
+   * 用客户端带来的 cookie 换一个短令牌。
+   * 令牌只是「播放器 URL 放不下 cookie」的折中，服务端重启即失效。
+   */
+  router.post(
+    '/session',
+    asyncRoute(async (req, res) => {
+      const body = req.body || {};
+      const cookies = {};
+      for (const id of SOURCES) {
+        const raw = body[id] || (body.cookies && body.cookies[id]);
+        if (raw && String(raw).trim()) cookies[id] = String(raw).trim();
+      }
+      // 也允许从头/query 读，方便直接用 header 换令牌
+      const fromReq = readLoginContext(req, store).cookies;
+      Object.assign(cookies, fromReq);
+
+      if (!Object.keys(cookies).length) {
+        throw new AppError('缺少登录态（body.kugou / body.netease）', 400);
+      }
+      const token = store.put(cookies);
+      res.json({
+        token,
+        expiresIn: Math.round(store.ttlMs / 1000),
+        sources: Object.keys(cookies),
+        hint: '客户端应同时保存完整 cookie；令牌仅用于播放器 URL',
+      });
+    })
+  );
+
+  /** 当前请求携带了哪些登录态（不代表上游仍然有效，有效性用 /login/verify） */
+  router.get('/login/status', (req, res) => {
+    const ctx = readLoginContext(req, store);
+    const list = registry.describe().filter((s) => s.capabilities?.login);
+    res.json({
+      via: ctx.via,
+      sources: list.map((s) => ({
+        id: s.id,
+        label: s.label,
+        carried: Boolean(ctx.cookies[s.id]),
+      })),
+      // 兼容旧前端：默认音源视角
+      source: list[0]?.id || null,
+      account: Boolean(ctx.cookies[list[0]?.id]),
+    });
+  });
+
+  /** 取二维码（匿名请求，不创建任何服务端会话） */
+  router.get(
+    '/login/qr',
+    asyncRoute(async (req, res) => {
+      const source = pickSource(req.query.source, registry);
+      const result = await sdk.loginQr(source);
+      res.json({ source, ...result });
+    })
+  );
+
+  /**
+   * 轮询扫码结果。
+   * status=4 时返回 `cookie`（客户端保存）与 `token`（可选，播放器用）。
+   */
+  router.get(
+    '/login/check',
+    asyncRoute(async (req, res) => {
+      const source = pickSource(req.query.source, registry);
+      const result = await sdk.loginCheck(String(req.query.key || ''), source);
+      if (Number(result.status) === 4 && result.cookie) {
+        const token = store.put({ [source]: result.cookie });
+        res.json({ source, ...result, token });
+        return;
+      }
+      res.json({ source, ...result });
+    })
+  );
+
+  /**
+   * 校验登录态与会员权限。
+   * 需要客户端带 cookie（header / query / 令牌任一），否则返回 401。
+   */
+  router.get(
+    '/login/verify',
+    asyncRoute(async (req, res) => {
+      const ctx = readLoginContext(req, store);
+      const source = pickSource(req.query.source, registry);
+      const cookie = ctx.cookies[source];
+      if (!cookie) throw new AppError(`缺少 ${source} 登录态，请先扫码登录`, 401);
+
+      const result = await sdk.vipStatus({
+        cookie,
+        uid: String(req.query.uid || ''),
+        br: Number(req.query.br) || 128,
+        source,
+      });
+      res.json({ source, ...result });
+    })
+  );
+
+  /** 退出：服务端只丢弃短令牌，客户端需自行清除本地 cookie */
+  router.post('/login/logout', (req, res) => {
+    const token = String(req.query.ks || req.query.ns || req.body?.token || '');
+    if (token) store.drop(token);
+    res.json({ ok: true, account: false, hint: '请客户端同时清除本地保存的 cookie' });
+  });
+
+  return router;
+}
+
+module.exports = { createAuthRoutes };
