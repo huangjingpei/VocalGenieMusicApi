@@ -172,7 +172,9 @@ function createAuthRoutes({ sdk, store }) {
 
   /** 退出：服务端只丢弃短令牌，客户端需自行清除本地 cookie */
   router.post('/login/logout', (req, res) => {
-    const token = String(req.query.ks || req.query.ns || req.body?.token || '');
+    const auth = String(req.get('authorization') || '');
+    const bearer = /^Bearer\s+(.+)$/i.exec(auth)?.[1] || '';
+    const token = String(req.query.ks || req.query.ns || req.body?.token || bearer || '').trim();
     if (token) store.drop(token);
     res.json({ ok: true, account: false, hint: '请客户端同时清除本地保存的 cookie' });
   });

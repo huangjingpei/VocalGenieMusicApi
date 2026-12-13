@@ -17,7 +17,11 @@
  */
 
 const { TtlCache } = require('../../core/cache');
+const { coverUrl } = require('../../core/text');
+const { AppError } = require('../../core/errors');
 const { createRequest } = require('../../../util/request');
+const { cryptoMd5 } = require('../../../util/crypto');
+const privilegeLiteMod = require('../../../module/privilege_lite');
 
 const { KugouSession } = require('./session');
 const { createKugouSearch } = require('./search');
@@ -31,20 +35,28 @@ const { createKugouAuth } = require('./auth');
 function createKugouProvider({ config, trackIndex }) {
   const call = (opts) => createRequest({ ...opts, ip: config.kugou.callIp });
 
-  // 跨会话共享的缓存（与账号无关）
+  // 跨会话共享的缓存（搜索/歌词与账号无关；urlCache 按 sessionScope 严格分桶防串链）
   const shared = {
     search: new TtlCache(config.caches.searchTtlMs, config.caches.maxEntries),
     lyric: new TtlCache(config.caches.lyricTtlMs, config.caches.maxEntries),
+    url: new TtlCache(config.caches.urlTtlMs, config.caches.maxEntries),
   };
 
   /**
    * 用指定会话装配一套能力。
    * @param {KugouSession} session
-   * @param {{urlCache: TtlCache}} caches
+   * @param {string} cacheScope
    */
-  function assemble(session, caches) {
+  function assemble(session, cacheScope) {
     const { search, toTrack } = createKugouSearch({ session, call, cache: shared.search });
-    const audio = createKugouAudio({ session, call, search, config, urlCache: caches.urlCache });
+    const audio = createKugouAudio({
+      session,
+      call,
+      search,
+      config,
+      urlCache: shared.url,
+      cacheScope,
+    });
     const lyricModule = createKugouLyric({ session, call, config });
     const auth = createKugouAuth({
       session,
@@ -62,6 +74,67 @@ function createKugouProvider({ config, trackIndex }) {
       return { ...result, cached: false };
     }
 
+    /** 按 uid（kugou:<HASH>:<AUDIOID>）懒回源重建 Track（进程重启或索引过期后自动恢复） */
+    async function fetchTrackByUid(uid) {
+      const parts = String(uid || '').split(':');
+      if (parts[0] !== 'kugou' || !parts[1]) {
+        throw new AppError('无效的酷狗曲目 UID', 400);
+      }
+      const hash = String(parts[1]).trim().toUpperCase();
+      if (!/^[A-F0-9]{16,64}$/.test(hash)) {
+        throw new AppError('无效的酷狗曲目 Hash', 400);
+      }
+      const audioId = parts[2] && /^\d+$/.test(parts[2]) ? Number(parts[2]) : 0;
+
+      let item = null;
+      try {
+        const resp = await privilegeLiteMod(
+          { hash: hash.toLowerCase(), album_id: 0, qualities: '128,320,flac', cookie: session.cookie },
+          call
+        );
+        item = Array.isArray(resp?.body?.data) ? resp.body.data[0] : null;
+      } catch {
+        item = null;
+      }
+
+      const rawName = String(item?.name || '').trim();
+      let title = rawName;
+      let artist = String(item?.singername || '').trim();
+      if (!artist && rawName.includes(' - ')) {
+        const splitIdx = rawName.indexOf(' - ');
+        artist = rawName.slice(0, splitIdx).trim();
+        title = rawName.slice(splitIdx + 3).trim() || rawName;
+      }
+      const relate = Array.isArray(item?.relate_goods) ? item.relate_goods : [];
+      const hqGoods = relate.find((g) => g && (g.level === 4 || g.quality === '320'));
+      const sqGoods = relate.find((g) => g && (g.level === 5 || g.quality === 'flac'));
+      const rawImg = String(item?.trans_param?.union_cover || item?.img || '');
+      const durationMs = Number(item?.info?.duration || 0);
+
+      return {
+        uid: `kugou:${hash}:${audioId}`,
+        provider: 'kugou',
+        sourceId: hash,
+        hash,
+        audioid: Number(item?.album_audio_id) || audioId,
+        albumId: Number(item?.album_id) || 0,
+        mixSongId: '',
+        hqHash: hqGoods?.hash ? String(hqGoods.hash).toUpperCase() : '',
+        sqHash: sqGoods?.hash ? String(sqGoods.hash).toUpperCase() : '',
+        title: title || hash,
+        artist,
+        album: String(item?.albumname || '').trim(),
+        durationSec: durationMs > 1000 ? Math.round(durationMs / 1000) : Math.round(durationMs),
+        cover: coverUrl(rawImg),
+        rawImage: rawImg,
+        hasHQ: Boolean(hqGoods?.hash),
+        hasSQ: Boolean(sqGoods?.hash),
+        payType: Number(item?.pay_type) || 0,
+        privilege: Number(item?.privilege) || 0,
+        native: item || { FileHash: hash, Audioid: audioId },
+      };
+    }
+
     return {
       // 会话视图也必须带上 id：上层会按 provider.id 聚合结果
       id: 'kugou',
@@ -69,6 +142,7 @@ function createKugouProvider({ config, trackIndex }) {
       session,
       search,
       toTrack,
+      fetchTrackByUid,
       resolveAudio: audio.resolveAudio,
       findFreeAlternatives: audio.findFreeAlternatives,
       lyric,
@@ -76,26 +150,26 @@ function createKugouProvider({ config, trackIndex }) {
     };
   }
 
-  // 宿主会话：stateless 模式下不读磁盘，只认环境变量（服务端不持有账号）
+  // 宿主会话：stateless 模式下既不读磁盘也不允许落盘（杜绝扫码/验证码登录污染宿主状态）
+  const stateless = config.kugou.stateless !== false;
   const hostSession = new KugouSession(config, {
-    loadFromDisk: config.kugou.stateless !== true,
+    loadFromDisk: !stateless,
+    persist: !stateless,
   });
 
-  const base = assemble(hostSession, {
-    urlCache: new TtlCache(config.caches.urlTtlMs, config.caches.maxEntries),
-  });
+  const base = assemble(hostSession, 'host');
 
   /**
-   * 按客户端 cookie 生成一个能力视图。
+   * 按客户端 cookie 生成一个能力视图（与共享 urlCache 按指纹严格隔离，既不串链又命中预热缓存）。
    * @param {string|KugouSession} cookieRaw
    */
   function withSession(cookieRaw) {
     const session =
       cookieRaw instanceof KugouSession ? cookieRaw : KugouSession.fromCookie(config, cookieRaw);
-    return assemble(session, {
-      // 每会话独立取链缓存，容量小、TTL 短，避免跨用户串链
-      urlCache: new TtlCache(config.caches.urlTtlMs, 50),
-    });
+    const scopeKey = `s:${cryptoMd5(
+      `${session.account.userid || ''}:${session.account.token || ''}:${session.mid}`
+    ).slice(0, 16)}`;
+    return assemble(session, scopeKey);
   }
 
   return {
@@ -109,7 +183,7 @@ function createKugouProvider({ config, trackIndex }) {
       loginModes: ['qr', 'cellphone'],
       trial: true,
       alternatives: true,
-      stateless: config.kugou.stateless,
+      stateless,
       // stateless 模式下登录态由客户端携带，服务端不持有账号
       serverAccount: hostSession.hasAccount,
       qualities: [128, 320, 740],

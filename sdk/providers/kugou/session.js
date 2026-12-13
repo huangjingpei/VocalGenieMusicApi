@@ -18,6 +18,7 @@
  */
 
 const fs = require('node:fs');
+const path = require('node:path');
 
 const { getGuid, calculateMid, generateWebGLHash, randomString } = require('../../../util/util');
 const { cryptoMd5 } = require('../../../util/crypto');
@@ -232,11 +233,16 @@ class KugouSession {
 
   /** 登录成功后保存：内存热生效 + 落盘（仅本人可读）。无状态模式拒绝落盘。 */
   save(account) {
+    if (!this.persist) return { ...this.account, ...account };
     this.account = { ...this.account, ...account };
-    if (!this.persist) return this.account;
     try {
+      fs.mkdirSync(path.dirname(this.accountFile), { recursive: true });
       fs.writeFileSync(this.accountFile, JSON.stringify(this.account, null, 2), 'utf8');
-      fs.chmodSync(this.accountFile, 0o600);
+      try {
+        fs.chmodSync(this.accountFile, 0o600);
+      } catch {
+        /* Windows 等环境忽略 chmod */
+      }
     } catch (err) {
       console.warn('[kugou] 账号凭证落盘失败:', err.message);
     }

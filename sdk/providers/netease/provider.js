@@ -15,12 +15,15 @@
  *   搜索 / 歌词与账号无关，跨会话共享缓存；取链与账号强相关，每会话独立缓存。
  */
 
+const crypto = require('node:crypto');
+
 const { TtlCache } = require('../../core/cache');
 const { AppError } = require('../../core/errors');
-const { NeteaseClient, cookiesToString } = require('./client');
+const { guessExt } = require('../../core/text');
+const { NeteaseClient, cookiesToString, sanitizeNeteaseCookie } = require('./client');
 
 /** 前端 br → 网易云音质档位 */
-const LEVEL_BY_BR = { 128: 'standard', 320: 'exhigh', 740: 'lossless', 999: 'lossless' };
+const LEVEL_BY_BR = { 128: 'standard', 192: 'higher', 320: 'exhigh', 740: 'lossless', 999: 'hires' };
 
 /**
  * 网易云登录类业务码 → 对 App 有意义的状态码与文案。
@@ -63,10 +66,10 @@ function toTrack(song) {
     durationSec: Math.round(Number(song.dt || song.duration || 0) / 1000),
     cover: String(album.picUrl || song.picUrl || ''),
     rawImage: String(album.picUrl || song.picUrl || ''),
-    hasHQ: false,
-    hasSQ: false,
+    hasHQ: Boolean(song.h || song.sq || song.hr),
+    hasSQ: Boolean(song.sq || song.hr),
     payType: mapPayType(song.fee),
-    privilege: 0,
+    privilege: Number(song.privilege?.pl) || 0,
     native: song,
   };
 }
@@ -74,19 +77,20 @@ function toTrack(song) {
 function createNeteaseProvider({ config, trackIndex }) {
   const stateless = config.netease.stateless !== false;
 
-  // 与账号无关的缓存，跨会话共享
+  // 与账号无关的缓存跨会话共享；urlCache 按 sessionScope 严格分桶防串链
   const shared = {
     search: new TtlCache(config.caches.searchTtlMs, config.caches.maxEntries),
     lyric: new TtlCache(config.caches.lyricTtlMs, config.caches.maxEntries),
+    url: new TtlCache(config.caches.urlTtlMs, config.caches.maxEntries),
   };
 
   /**
    * 用指定客户端装配一套能力。
    * @param {NeteaseClient} client
-   * @param {{urlCache: TtlCache}} caches
+   * @param {string} cacheScope
    */
-  function assemble(client, caches) {
-    const urlCache = caches.urlCache;
+  function assemble(client, cacheScope) {
+    const urlCache = shared.url;
 
     async function search({ keywords, page = 1, limit = 30 }) {
       const kw = String(keywords || '').trim();
@@ -119,7 +123,7 @@ function createNeteaseProvider({ config, trackIndex }) {
     /** 取链：匿名返回版权曲目的试听片段时，按 trial 标记透出 */
     async function resolveAudio(track, requestedBr) {
       const level = LEVEL_BY_BR[requestedBr] || 'standard';
-      const cacheKey = `${track.uid}|${requestedBr}`;
+      const cacheKey = `${cacheScope}|${track.uid}|${requestedBr}`;
       const cached = urlCache.get(cacheKey);
       if (cached) return { ...cached, cached: true };
 
@@ -136,13 +140,15 @@ function createNeteaseProvider({ config, trackIndex }) {
       }
 
       const freeTrial = item.freeTrialInfo;
+      const rawType = String(item.type || '').trim().toLowerCase();
+      const ext = /^[a-z0-9]{2,5}$/.test(rawType) ? rawType : guessExt(url, 'mp3');
       const result = {
         uid: track.uid,
         url,
         backupUrl: '',
         br: Math.round((Number(item.br) || 128000) / 1000),
         size: Number(item.size) || 0,
-        ext: String(item.type || 'mp3').toLowerCase() === 'flac' ? 'flac' : 'mp3',
+        ext,
         trial: Boolean(freeTrial),
         ...(freeTrial
           ? { trialSec: Math.max(0, Number(freeTrial.end) - Number(freeTrial.start)) || 32 }
@@ -151,6 +157,20 @@ function createNeteaseProvider({ config, trackIndex }) {
       };
       urlCache.set(cacheKey, result);
       return result;
+    }
+
+    /** 按 uid（netease:<SONGID>）懒回源重建 Track（服务重启或索引过期后自动恢复） */
+    async function fetchTrackByUid(uid) {
+      const parts = String(uid || '').split(':');
+      if (parts[0] !== 'netease' || !parts[1] || !/^\d+$/.test(parts[1])) {
+        throw new AppError('无效的网易云曲目 UID', 400);
+      }
+      const songId = parts[1];
+      const json = await client.get('/song/detail', { ids: songId });
+      const song = Array.isArray(json?.songs) ? json.songs[0] : null;
+      const track = toTrack(song);
+      if (!track) throw new AppError('未找到对应的网易云曲目', 404);
+      return track;
     }
 
     async function lyric(track) {
@@ -289,7 +309,8 @@ function createNeteaseProvider({ config, trackIndex }) {
       );
       const code = Number(resp?.code);
       if (code === 803) {
-        const cookie = String(resp?.cookie || '').trim();
+        const rawCookie = String(resp?.cookie || '').trim();
+        const cookie = sanitizeNeteaseCookie(rawCookie) || rawCookie;
         if (cookie) {
           let userId = resp?.account?.userId || null;
           let nickname = null;
@@ -330,6 +351,7 @@ function createNeteaseProvider({ config, trackIndex }) {
       const result = {
         account: client.hasAccount,
         userid: client.publicAccount.userid,
+        nickname: client.publicAccount.nickname,
         vip: null,
         vipError: null,
         probe: null,
@@ -339,13 +361,16 @@ function createNeteaseProvider({ config, trackIndex }) {
         // 301 = 未登录，按正常状态码接住，用来判定登录态是否已失效
         const info = await client.get('/login/status', { timestamp: Date.now() }, { allowCodes: [301] });
         const profile = info?.data?.profile || info?.profile || null;
+        const accountInfo = info?.data?.account || info?.account || null;
         if (!profile) {
           result.account = false;
           result.expired = true;
           result.hint = '网易云登录态已失效（cookie 无效或过期），请重新扫码登录';
           return result;
         }
-        const vip = profile.vipType != null ? Number(profile.vipType) : 0;
+        result.userid = profile.userId || accountInfo?.id || result.userid;
+        result.nickname = profile.nickname || result.nickname;
+        const vip = profile.vipType != null ? Number(profile.vipType) : Number(accountInfo?.vipType || 0);
         result.vip = {
           isVip: vip > 0,
           vipType: vip || null,
@@ -383,23 +408,23 @@ function createNeteaseProvider({ config, trackIndex }) {
       client,
       search,
       toTrack,
+      fetchTrackByUid,
       resolveAudio,
       lyric,
       auth: { status: () => client.publicAccount, sendCode, loginCellphone, qr, check, logout, verify },
     };
   }
 
-  // 宿主客户端：无状态模式下不读磁盘（服务端不持有账号）
-  const hostClient = new NeteaseClient(config, { loadFromDisk: !stateless });
-  const base = assemble(hostClient, {
-    urlCache: new TtlCache(config.caches.urlTtlMs, config.caches.maxEntries),
-  });
+  // 宿主客户端：无状态模式下既不读磁盘也不允许落盘
+  const hostClient = new NeteaseClient(config, { loadFromDisk: !stateless, persist: !stateless });
+  const base = assemble(hostClient, 'host');
 
-  /** 按客户端 cookie 生成能力视图 */
+  /** 按客户端 cookie 生成能力视图（按指纹隔离取链缓存，命中预热且不串链） */
   function withSession(cookieRaw) {
     const client =
       cookieRaw instanceof NeteaseClient ? cookieRaw : NeteaseClient.fromCookie(config, cookieRaw);
-    return assemble(client, { urlCache: new TtlCache(config.caches.urlTtlMs, 50) });
+    const scopeKey = `s:${crypto.createHash('md5').update(client.cookie).digest('hex').slice(0, 16)}`;
+    return assemble(client, scopeKey);
   }
 
   return {

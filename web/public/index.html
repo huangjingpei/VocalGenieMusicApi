@@ -556,13 +556,11 @@
     probeTrack(it, br);
   }
 
-  // 读取服务端解析结果：区分「完整曲目」与「试听片段」，并给出替代版本
+  // 读取服务端解析结果：必须带上登录态 cookie，否则会员也会被误判为试听片段
   async function probeTrack(it, br) {
     const myUid = it.uid;
     try {
-      const res = await fetch(`/api/resolve?uid=${encodeURIComponent(myUid)}&br=${br}`);
-      if (!res.ok) return;
-      const d = await res.json();
+      const d = await api(`/api/resolve?uid=${encodeURIComponent(myUid)}&br=${br}`);
       if (playingUid !== myUid) return; // 用户已切歌，丢弃过期结果
       if (d.trial) {
         renderAlts(d.alternatives || [], d.trialSec);
@@ -1036,8 +1034,8 @@
       btn.classList.add('on');
       loginSource = btn.dataset.source;
       refreshAccount();
-      // 已登录的账号直接展示状态，未登录才按当前登录方式继续
-      if (btnLogin.classList.contains('on') && loginSource === 'kugou') {
+      // 已登录的账号直接展示状态（酷狗与网易云一视同仁），未登录才按当前登录方式继续
+      if (btnLogin.classList.contains('on')) {
         qrBox.innerHTML = '<div class="qr-loading">当前已登录</div>';
         qrTip.textContent = '如需切换账号，请先退出登录';
         runVerify();

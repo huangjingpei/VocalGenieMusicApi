@@ -21,7 +21,7 @@ const { AppError } = require('../../core/errors');
 /** 取链失败时，哪些错误码值得尝试兜底（35104 = 版权/付费拦截） */
 const FALLBACK_CODES = new Set([35104, 0]);
 
-function createKugouAudio({ session, call, search, config, urlCache }) {
+function createKugouAudio({ session, call, search, config, urlCache, cacheScope = 'host' }) {
   const qualityOrder = config.quality.order;
 
   /**
@@ -167,7 +167,7 @@ function createKugouAudio({ session, call, search, config, urlCache }) {
     const startQuality = config.quality.byBr[requestedBr] || '128';
     const order = qualityOrder[startQuality] || ['128'];
 
-    const cacheKey = `${track.uid}|${requestedBr}`;
+    const cacheKey = `${cacheScope}|${track.uid}|${requestedBr}`;
     const cached = urlCache.get(cacheKey);
     if (cached) return { ...cached, cached: true };
 

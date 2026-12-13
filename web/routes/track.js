@@ -21,6 +21,30 @@ const { readLoginContext } = require('../http/login-ctx');
 function createTrackRoutes({ sdk, store }) {
   const router = express.Router();
 
+  /** 曲目完整 Meta（支持断电/重启后按 uid 自动懒回源重建） */
+  router.get(
+    '/track',
+    asyncRoute(async (req, res) => {
+      const uid = String(req.query.uid || '').trim();
+      const track = await sdk.ensureTrack(uid, readLoginContext(req, store));
+      res.json({
+        uid: track.uid,
+        provider: track.provider,
+        sourceId: track.sourceId,
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        durationSec: track.durationSec,
+        cover: track.cover,
+        rawImage: track.rawImage,
+        hasHQ: Boolean(track.hasHQ),
+        hasSQ: Boolean(track.hasSQ),
+        payType: track.payType,
+        privilege: track.privilege,
+      });
+    })
+  );
+
   /** 解析直链（含试听标记、替代版本、下载文件名） */
   router.get(
     '/resolve',
@@ -95,8 +119,8 @@ function createTrackRoutes({ sdk, store }) {
     });
   }
 
-  router.get('/stream', (req, res) => proxy(req, res, 'inline'));
-  router.get('/download', (req, res) => proxy(req, res, 'attachment'));
+  router.get('/stream', asyncRoute((req, res) => proxy(req, res, 'inline')));
+  router.get('/download', asyncRoute((req, res) => proxy(req, res, 'attachment')));
 
   return router;
 }

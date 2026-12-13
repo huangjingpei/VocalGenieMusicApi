@@ -19,19 +19,23 @@
  */
 
 function safeDecode(value) {
-  const text = String(value || '');
+  const text = String(value || '').trim();
   if (!text) return '';
   try {
-    const decoded = Buffer.from(text, 'base64').toString('utf8');
-    // base64 解出可打印内容才认，否则按 URL 编码再试一次
-    if (/^[\x20-\x7e\u4e00-\u9fa5;=_.\-]+$/.test(decoded) && decoded.includes('=')) return decoded;
+    // 兼容标准 Base64 与 URL-safe Base64
+    const normalized = text.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+    const decoded = Buffer.from(normalized + pad, 'base64').toString('utf8');
+    if (decoded.includes('=') && !/[\x00-\x1f\x7f\uFFFD]/.test(decoded)) {
+      return decoded.trim();
+    }
   } catch {
     /* 继续尝试 */
   }
   try {
-    return decodeURIComponent(text);
+    return decodeURIComponent(text).replace(/[\r\n]+/g, '; ').trim();
   } catch {
-    return text;
+    return text.replace(/[\r\n]+/g, '; ').trim();
   }
 }
 
@@ -42,37 +46,50 @@ function safeDecode(value) {
  */
 function readLoginContext(req, store) {
   const cookies = {};
-  let via = 'none';
+  const sourcesVia = new Set();
 
   const hk = req.get('x-kugou-cookie');
   const hn = req.get('x-netease-cookie');
-  if (hk) {
-    cookies.kugou = String(hk).trim();
-    via = 'header';
+  if (hk && String(hk).trim()) {
+    cookies.kugou = String(hk).replace(/[\r\n]+/g, '; ').trim();
+    sourcesVia.add('header');
   }
-  if (hn) {
-    cookies.netease = String(hn).trim();
-    via = 'header';
+  if (hn && String(hn).trim()) {
+    cookies.netease = String(hn).replace(/[\r\n]+/g, '; ').trim();
+    sourcesVia.add('header');
   }
 
   if (!cookies.kugou && req.query.kc) {
-    cookies.kugou = safeDecode(req.query.kc);
-    via = 'query';
+    const val = safeDecode(req.query.kc);
+    if (val) {
+      cookies.kugou = val;
+      sourcesVia.add('query');
+    }
   }
   if (!cookies.netease && req.query.nc) {
-    cookies.netease = safeDecode(req.query.nc);
-    via = 'query';
+    const val = safeDecode(req.query.nc);
+    if (val) {
+      cookies.netease = val;
+      sourcesVia.add('query');
+    }
   }
 
-  if (!cookies.kugou && !cookies.netease) {
+  // 按音源逐一用短令牌补齐（Header/Query 优先级更高，但不屏蔽另一个音源的短令牌）
+  if (!cookies.kugou || !cookies.netease) {
     const auth = String(req.get('authorization') || '');
     const bearer = /^Bearer\s+(.+)$/i.exec(auth)?.[1];
     const token = req.query.ks || req.query.ns || bearer;
     if (token) {
       const hit = store.get(token);
       if (hit) {
-        Object.assign(cookies, hit);
-        via = 'token';
+        let used = false;
+        for (const [k, v] of Object.entries(hit)) {
+          if (!cookies[k] && v) {
+            cookies[k] = v;
+            used = true;
+          }
+        }
+        if (used) sourcesVia.add('token');
       }
     }
   }
@@ -80,6 +97,7 @@ function readLoginContext(req, store) {
   for (const key of Object.keys(cookies)) {
     if (!cookies[key]) delete cookies[key];
   }
+  const via = sourcesVia.size === 0 ? 'none' : [...sourcesVia].join('+');
   return { cookies, via };
 }
 

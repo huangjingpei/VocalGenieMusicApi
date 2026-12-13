@@ -65,10 +65,33 @@ function createMusicSdk(options = {}) {
     registry.register(createNeteaseProvider({ config, trackIndex }));
   }
 
+  /**
+   * 获取曲目：优先命中内存索引，未命中（如服务重启/跨会话传 uid）则按 uid 前缀懒回源重建并回填索引。
+   * @param {string} uid
+   * @param {object} [ctx]
+   */
+  async function ensureTrack(uid, ctx) {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) throw new AppError('缺少曲目 uid', 400);
+    const hit = trackIndex.get(cleanUid);
+    if (hit) return hit;
+
+    const base = registry.forUid(cleanUid);
+    if (base && typeof base.fetchTrackByUid === 'function') {
+      const provider = withContext(base, ctx);
+      const hydrated = await provider.fetchTrackByUid(cleanUid);
+      if (hydrated && hydrated.uid) {
+        trackIndex.remember([hydrated]);
+        return hydrated;
+      }
+    }
+    return trackIndex.require(cleanUid);
+  }
+
   // ---- 服务编排 ----
   const onlineSource = createOnlineSource({ config });
   const searchService = createSearchService({ registry, trackIndex });
-  const resolver = createResolver({ registry, trackIndex });
+  const resolver = createResolver({ registry, trackIndex, ensureTrack });
 
   // ---------------- 语义化 API ----------------
 
@@ -135,9 +158,9 @@ function createMusicSdk(options = {}) {
     return { br, items, errors, requested: list.length, ok: items.length };
   }
 
-  /** 按 uid 取歌词（自动路由到所属音源，LRC 已解析成结构化行） */
+  /** 按 uid 取歌词（自动路由到所属音源，索引过期时自动回源重建，LRC 已解析成结构化行） */
   async function lyric(uid, ctx) {
-    const track = trackIndex.require(uid);
+    const track = await ensureTrack(uid, ctx);
     const base = registry.forTrack(track);
     if (!base || typeof base.lyric !== 'function') {
       throw new AppError('该音源暂不提供歌词', 503);
@@ -267,8 +290,8 @@ function createMusicSdk(options = {}) {
    * 按曲目检索第三方候选音源。
    * @param {string} uid
    */
-  async function onlineSearch(uid) {
-    const track = trackIndex.require(uid);
+  async function onlineSearch(uid, ctx) {
+    const track = await ensureTrack(uid, ctx);
     const items = await onlineSource.searchSources(track);
     return { uid, title: track.title, artist: track.artist, sources: items };
   }
@@ -348,6 +371,7 @@ function createMusicSdk(options = {}) {
     onlineSearch,
     onlinePrepare,
     // 辅助
+    ensureTrack,
     findTrack,
     coverUrl,
     sources,

@@ -1,5 +1,7 @@
 'use strict';
 
+const { AppError } = require('./errors');
+
 /**
  * 曲目索引（内存 LRU）。
  *
@@ -36,9 +38,7 @@ class TrackIndex {
   require(uid, message = '曲目已过期，请重新搜索') {
     const track = this.map.get(uid);
     if (!track) {
-      const err = new Error(message);
-      err.status = 404;
-      throw err;
+      throw new AppError(message, 404, { code: 'TRACK_NOT_FOUND' });
     }
     return track;
   }

@@ -19,6 +19,35 @@ const path = require('node:path');
 
 const { AppError } = require('../../core/errors');
 
+/** Set-Cookie 属性名（清洗给客户端/Header 传输时剔除，避免冗长与解析异常） */
+const SET_COOKIE_ATTRS = new Set([
+  'max-age',
+  'expires',
+  'path',
+  'domain',
+  'httponly',
+  'secure',
+  'samesite',
+  'priority',
+]);
+
+/** 把网易云上游返回的原始 cookie 串（常混着 Max-Age/Path/Expires）清洗为干净的 k=v; k2=v2 */
+function sanitizeNeteaseCookie(raw) {
+  const pairs = new Map();
+  String(raw || '')
+    .replace(/[\r\n]+/g, '; ')
+    .split(/;\s*/)
+    .forEach((seg) => {
+      const idx = seg.indexOf('=');
+      if (idx <= 0) return;
+      const k = seg.slice(0, idx).trim();
+      const v = seg.slice(idx + 1).trim();
+      if (!k || SET_COOKIE_ATTRS.has(k.toLowerCase())) return;
+      pairs.set(k, v);
+    });
+  return [...pairs.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
 class NeteaseClient {
   /**
    * @param {object} config
@@ -38,7 +67,8 @@ class NeteaseClient {
     if (options.raw) {
       this.stateless = true;
       this.persist = false;
-      this.account = { cookie: String(options.raw).trim() };
+      const cleaned = sanitizeNeteaseCookie(options.raw) || String(options.raw).replace(/[\r\n]+/g, ' ').trim();
+      this.account = { cookie: cleaned };
       return;
     }
 
@@ -96,10 +126,16 @@ class NeteaseClient {
   }
 
   saveAccount(account) {
+    if (!this.persist) return { ...this.account, ...account };
     this.account = { ...this.account, ...account };
-    if (!this.persist) return this.account;
     try {
+      fs.mkdirSync(path.dirname(this.accountFile), { recursive: true });
       fs.writeFileSync(this.accountFile, JSON.stringify(this.account, null, 2), 'utf8');
+      try {
+        fs.chmodSync(this.accountFile, 0o600);
+      } catch {
+        /* Windows 等环境忽略 chmod */
+      }
     } catch (err) {
       console.warn('[netease] 凭证落盘失败:', err.message);
     }
@@ -159,8 +195,9 @@ class NeteaseClient {
       throw this.normalize(err, route);
     }
     const body = result?.body;
-    const code = Number(body?.code);
-    const passable = code === 200 || code === undefined || allowCodes.includes(code);
+    const hasCode = body && body.code !== undefined && body.code !== null;
+    const code = hasCode ? Number(body.code) : 200;
+    const passable = !hasCode || code === 200 || allowCodes.includes(code);
     if (!passable) throw new AppError(this.describe(code, body), 502, { code });
     return { body, cookie: result?.cookie || [] };
   }
@@ -181,8 +218,9 @@ class NeteaseClient {
       const resp = await fetch(url, { headers, signal: controller.signal });
       if (!resp.ok) throw new AppError(`网易云接口响应 ${resp.status}`, 502);
       const json = await resp.json();
-      const code = Number(json?.code);
-      const passable = code === 200 || code === undefined || allowCodes.includes(code);
+      const hasCode = json && json.code !== undefined && json.code !== null;
+      const code = hasCode ? Number(json.code) : 200;
+      const passable = !hasCode || code === 200 || allowCodes.includes(code);
       if (!passable) throw new AppError(this.describe(code, json), 502, { code });
       // HTTP 模式下同样保留 Set-Cookie，保证两种模式行为一致
       const setCookie =
@@ -232,4 +270,4 @@ function cookiesToString(list) {
   return pairs.join('; ');
 }
 
-module.exports = { NeteaseClient, cookiesToString };
+module.exports = { NeteaseClient, cookiesToString, sanitizeNeteaseCookie };

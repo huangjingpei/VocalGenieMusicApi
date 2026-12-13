@@ -23,7 +23,7 @@ const { AppError } = require('../core/errors');
 const { buildFilename } = require('../core/text');
 const { withContext } = require('../providers/registry');
 
-function createResolver({ registry, trackIndex }) {
+function createResolver({ registry, trackIndex, ensureTrack }) {
   /**
    * 生成保存/下载用的文件名（试听片段带时长标记）
    * @param {{title?: string, artist?: string}} track
@@ -42,7 +42,7 @@ function createResolver({ registry, trackIndex }) {
    * @param {{cookies?: Record<string,string>, cookie?: string}} [ctx]
    */
   async function resolve(uid, br, ctx) {
-    const track = trackIndex.require(uid);
+    const track = ensureTrack ? await ensureTrack(uid, ctx) : trackIndex.require(uid);
     const base = registry.forTrack(track);
     if (!base) throw new AppError('该曲目所属音源当前不可用', 503);
 

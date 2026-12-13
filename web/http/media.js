@@ -143,17 +143,34 @@ async function proxyUpstreamAudio(req, res, opts) {
   }
 
   const reader = upstream.body.getReader();
+  const waitDrain = () =>
+    new Promise((resolve) => {
+      if (controller.signal.aborted || res.destroyed || res.writableEnded) {
+        resolve();
+        return;
+      }
+      const done = () => {
+        res.off('drain', done);
+        res.off('close', done);
+        res.off('error', done);
+        resolve();
+      };
+      res.once('drain', done);
+      res.once('close', done);
+      res.once('error', done);
+    });
   try {
     for (;;) {
+      if (controller.signal.aborted || res.destroyed) break;
       // eslint-disable-next-line no-await-in-loop
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done || controller.signal.aborted || res.destroyed) break;
       if (!res.write(Buffer.from(value))) {
         // eslint-disable-next-line no-await-in-loop
-        await new Promise((r) => res.once('drain', r));
+        await waitDrain();
       }
     }
-    res.end();
+    if (!res.destroyed && !res.writableEnded) res.end();
   } catch {
     // 上游中断或我们主动 abort：都不该是 500
     if (!res.writableEnded) res.destroy();
