@@ -94,6 +94,23 @@
   .badge.hq { background: rgba(41,182,246,.16); color: #6fd0ff; border: 1px solid rgba(41,182,246,.35); }
   .badge.sq { background: rgba(255,92,114,.16); color: #ff8a9a; border: 1px solid rgba(255,92,114,.35); }
   .badge.pay { background: rgba(255,183,77,.14); color: #ffcf80; border: 1px solid rgba(255,183,77,.3); }
+  .badge.dur { background: rgba(255,255,255,.06); color: var(--muted); border: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+  /* 曲目 meta 信息行：平台 / 品质 / VIP / 时长，独立成行不被截断 */
+  .row .meta .metaline { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 5px; }
+  .row .meta .metaline .badge { margin-left: 0; }
+  .row .meta .metaline .badge.dur { margin-left: auto; }
+  /* 播放区 meta 行 */
+  .now .metaline { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 5px; }
+  .now .metaline .badge { margin-left: 0; }
+  /* 分页控件 */
+  .pager { display: flex; align-items: center; justify-content: center; gap: 14px; margin: 16px 0 8px; }
+  .pg-btn {
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    border-radius: 9px; padding: 7px 16px; font-size: 13px; cursor: pointer; transition: all .12s;
+  }
+  .pg-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  .pg-btn:disabled { opacity: .4; cursor: default; }
+  .pg-info { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; min-width: 120px; text-align: center; }
   .row .actions { display: flex; gap: 8px; }
   .icon-btn {
     width: 36px; height: 36px; border-radius: 9px; border: 1px solid var(--line);
@@ -328,6 +345,11 @@
   </div>
 
   <div class="list" id="list"></div>
+  <div class="pager" id="pager" style="display:none">
+    <button class="pg-btn" id="pgPrev">‹ 上一页</button>
+    <span class="pg-info" id="pgInfo">第 1 页</span>
+    <button class="pg-btn" id="pgNext">下一页 ›</button>
+  </div>
 </div>
 
 <!-- 底部播放器 -->
@@ -338,6 +360,7 @@
       <div class="t">
         <div class="n" id="pName">未播放</div>
         <div class="a" id="pArtist"></div>
+        <div class="metaline" id="pMeta"></div>
       </div>
     </div>
     <div class="controls">
@@ -367,17 +390,26 @@
   const $ = (id) => document.getElementById(id);
   const listEl = $('list');
   const hintEl = $('hint');
+  const pager = $('pager');
+  const pgPrev = $('pgPrev');
+  const pgNext = $('pgNext');
+  const pgInfo = $('pgInfo');
   const qEl = $('q');
   const btnSearch = $('btnSearch');
   const qualityEl = $('quality');
   const sourceSeg = $('sourceSeg');
   // 当前音源：kugou | netease | all
   let currentSource = 'kugou';
+  // 分页状态：每页条数与上游上限一致（30），total 由搜索响应给出
+  const PAGE_SIZE = 30;
+  let currentPage = 1;
+  let totalResults = 0;
   const player = $('player');
   const audio = $('audio');
   const pCover = $('pCover');
   const pName = $('pName');
   const pArtist = $('pArtist');
+  const pMeta = $('pMeta');
   const btnDownload = $('btnDownload');
   const btnLyric = $('btnLyric');
   const altsBar = $('altsBar');
@@ -427,6 +459,19 @@
     const m = Math.floor(sec / 60);
     const s = String(sec % 60).padStart(2, '0');
     return `${m}:${s}`;
+  }
+
+  // 曲目 meta 徽标：来源平台 / 品质 / VIP / 时长（列表与播放区共用）
+  // payType: 0=免费，>0=付费/VIP（酷狗可直接给出具体档位，网易云 fee 0→0 其余→1）
+  function metaBadges(it) {
+    const src = it.provider === 'netease' ? 'netease' : 'kugou';
+    const srcLabel = it.provider === 'netease' ? '网易云' : '酷狗';
+    let h = `<span class="badge src-${src}">${srcLabel}</span>`;
+    if (it.hasSQ) h += '<span class="badge sq">SQ</span>';
+    else if (it.hasHQ) h += '<span class="badge hq">HQ</span>';
+    if (Number(it.payType) > 0) h += '<span class="badge pay">VIP</span>';
+    if (it.durationSec) h += `<span class="badge dur">${fmtDur(it.durationSec)}</span>`;
+    return h;
   }
 
   // ---- 登录态归客户端所有（服务端不存账号）----
@@ -493,27 +538,40 @@
   }
 
   // ---------------- 搜索 ----------------
-  async function doSearch() {
+  async function doSearch(page) {
     const q = qEl.value.trim();
     if (!q) return;
+    currentPage = Math.max(1, Number(page) || 1);
     btnSearch.disabled = true;
     hintEl.textContent = '搜索中…';
     listEl.innerHTML = '';
+    pager.style.display = 'none';
     try {
       const data = await api(
-        `/api/search?q=${encodeURIComponent(q)}&limit=30&source=${encodeURIComponent(currentSource)}`
+        `/api/search?q=${encodeURIComponent(q)}&page=${currentPage}&limit=${PAGE_SIZE}&source=${encodeURIComponent(currentSource)}`
       );
-      renderList(data.items || []);
+      const items = data.items || [];
+      renderList(items);
+      totalResults = Number(data.total) || items.length;
       const srcLabel = { kugou: '酷狗', netease: '网易云', all: '全部音源' }[currentSource] || '';
-      hintEl.textContent = data.items.length
-        ? `共 ${data.items.length} 首${srcLabel ? ' · ' + srcLabel : ''}${data.cached ? '（缓存）' : ''}`
+      hintEl.textContent = items.length
+        ? `共 ${totalResults} 首 · 第 ${currentPage}/${Math.max(1, Math.ceil(totalResults / PAGE_SIZE))} 页${srcLabel ? ' · ' + srcLabel : ''}${data.cached ? '（缓存）' : ''}`
         : '没有找到结果';
+      updatePager(items.length);
     } catch (err) {
       hintEl.textContent = '搜索失败';
       toast(err.message, true);
     } finally {
       btnSearch.disabled = false;
     }
+  }
+
+  function updatePager(itemCount) {
+    const maxPage = Math.max(1, Math.ceil(totalResults / PAGE_SIZE));
+    pager.style.display = itemCount ? 'flex' : 'none';
+    pgInfo.textContent = `第 ${currentPage} / ${maxPage} 页`;
+    pgPrev.disabled = currentPage <= 1;
+    pgNext.disabled = currentPage >= maxPage;
   }
 
   function renderList(items) {
@@ -526,21 +584,13 @@
       const row = document.createElement('div');
       row.className = 'row';
       row.dataset.uid = it.uid;
-      const badges =
-        (currentSource === 'all'
-          ? `<span class="badge src-${it.provider === 'netease' ? 'netease' : 'kugou'}">${
-              it.provider === 'netease' ? '网易云' : '酷狗'
-            }</span>`
-          : '') +
-        (it.hasSQ ? '<span class="badge sq">SQ</span>' : '') +
-        (it.hasHQ ? '<span class="badge hq">HQ</span>' : '') +
-        (it.payType > 0 ? '<span class="badge pay">付费</span>' : '');
       row.innerHTML = `
         <div class="idx">${i + 1}</div>
         <img class="cover" loading="lazy" src="${it.cover || ''}" alt="" onerror="this.style.visibility='hidden'"/>
         <div class="meta">
-          <div class="name">${escapeHtml(it.title)}${badges}</div>
-          <div class="sub">${escapeHtml(it.artist)}${it.album ? ' · ' + escapeHtml(it.album) : ''}${it.durationSec ? ' · ' + fmtDur(it.durationSec) : ''}</div>
+          <div class="name">${escapeHtml(it.title)}</div>
+          <div class="sub">${escapeHtml(it.artist)}${it.album ? ' · ' + escapeHtml(it.album) : ''}</div>
+          <div class="metaline">${metaBadges(it)}</div>
         </div>
         <div class="actions">
           <button class="icon-btn play" title="试听">▶</button>
@@ -568,6 +618,7 @@
 
     pName.textContent = it.title;
     pArtist.textContent = it.artist + (it.album ? ' · ' + it.album : '');
+    pMeta.innerHTML = metaBadges(it);
     pCover.src = it.cover || '';
     player.classList.add('show');
     btnDownload.disabled = false;
@@ -1134,19 +1185,23 @@
   refreshAccount();
 
   // ---------------- 事件绑定 ----------------
-  btnSearch.addEventListener('click', doSearch);
+  btnSearch.addEventListener('click', () => doSearch(1));
 
-  // 音源切换：切换后若已有搜索结果则立即重搜
+  // 翻页
+  pgPrev.addEventListener('click', () => { if (currentPage > 1) doSearch(currentPage - 1); });
+  pgNext.addEventListener('click', () => doSearch(currentPage + 1));
+
+  // 音源切换：切换后若已有搜索结果则从第 1 页重搜
   sourceSeg.querySelectorAll('.seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (btn.classList.contains('on')) return;
       sourceSeg.querySelectorAll('.seg-btn').forEach((b) => b.classList.remove('on'));
       btn.classList.add('on');
       currentSource = btn.dataset.source;
-      if (qEl.value.trim()) doSearch();
+      if (qEl.value.trim()) doSearch(1);
     });
   });
-  qEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
+  qEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(1); });
   // 音质切换后重载当前曲
   qualityEl.addEventListener('change', async () => {
     if (current) {

@@ -42,6 +42,7 @@ const { createKugouProvider } = require('./providers/kugou/provider');
 const { createNeteaseProvider } = require('./providers/netease/provider');
 const { createOnlineSource } = require('./services/online-source');
 const { createSearchService } = require('./services/search-service');
+const { createRanker } = require('./services/ranking');
 const { createResolver } = require('./services/resolver');
 const { AppError } = require('./core/errors');
 const { coverUrl, parseLrc } = require('./core/text');
@@ -90,7 +91,8 @@ function createMusicSdk(options = {}) {
 
   // ---- 服务编排 ----
   const onlineSource = createOnlineSource({ config });
-  const searchService = createSearchService({ registry, trackIndex });
+  const ranker = createRanker({ config });
+  const searchService = createSearchService({ registry, trackIndex, ranker });
   const resolver = createResolver({ registry, trackIndex, ensureTrack });
 
   // ---------------- 语义化 API ----------------

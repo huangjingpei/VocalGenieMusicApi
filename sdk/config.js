@@ -52,6 +52,14 @@ const config = {
     maxTracks: 2000,
   },
 
+  // 搜索结果排序策略（聚合层，纯本地重排，不增加上游请求）
+  ranking: {
+    // 是否开启排序：0 关闭（保留上游/交错原始顺序）
+    enabled: process.env.RANKING_ENABLED !== '0',
+    // paid-first：付费(payType>0)曲目排前面；none：不排序
+    mode: process.env.RANKING_MODE || 'paid-first',
+  },
+
   kugou: {
     platform: process.env.platform || 'lite',
     webgl: process.env.KUGOU_API_WEBGL || '',
