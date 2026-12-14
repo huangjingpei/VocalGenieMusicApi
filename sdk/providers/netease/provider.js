@@ -20,7 +20,7 @@ const crypto = require('node:crypto');
 const { TtlCache } = require('../../core/cache');
 const { AppError, buildRisk } = require('../../core/errors');
 const { guessExt } = require('../../core/text');
-const { NeteaseClient, cookiesToString, sanitizeNeteaseCookie } = require('./client');
+const { NeteaseClient, cookiesToString, sanitizeNeteaseCookie, mergeCookies } = require('./client');
 
 /** 前端 br → 网易云音质档位 */
 const LEVEL_BY_BR = { 128: 'standard', 192: 'higher', 320: 'exhigh', 740: 'lossless', 999: 'hires' };
@@ -32,7 +32,11 @@ const LEVEL_BY_BR = { 128: 'standard', 192: 'higher', 320: 'exhigh', 740: 'lossl
  * 若按通用错误当 502 透传，App 只能提示「服务不可用」。
  */
 const AUTH_CODE_HINT = {
-  400: { status: 400, message: '手机号或参数不正确' },
+  // 400 是网易云短信/登录接口的通用业务错误码（单日次数超限、间隔过短、格式错误、临时风控等都可能返回 400），
+  // 必须优先透出上游真实的 message/msg，只有上游未给明确说明时才兜底提示「手机号或参数不正确」。
+  400: { status: 400, message: '手机号或参数不正确', preferUpstream: true },
+  405: { status: 429, message: '发送验证码间隔过短，请稍后再试', preferUpstream: true },
+  406: { status: 429, message: '操作过于频繁，请稍后再试', preferUpstream: true },
   301: { status: 401, message: '登录态已失效，请重新登录' },
   // 410：号码本身有效、验证码也校验通过，但该号码没有网易云账号。
   // 用 404 而不是 410，App 可据此直接把用户导向注册页。
@@ -41,12 +45,13 @@ const AUTH_CODE_HINT = {
   503: { status: 400, message: '验证码错误，请重新输入' },
   501: { status: 401, message: '该账号不存在或未绑定邮箱，请确认登录方式' },
   509: { status: 429, message: '操作过于频繁，请稍后再试' },
-  // 风控两档：10004 设备环境可疑（新账号首次登录常见），-460 出口 IP 被标记。
-  // 两者都不是参数问题，重试同一请求只会持续失败，必须引导换环境。
+  // 风控两档：10004 设备环境可疑（新账号首次登录常见），-460/-462 出口 IP 或行为风控。
+  // 这些都不是参数问题，重试同一请求只会持续失败，必须引导换环境或安全验证。
   // 注意：10004 只在**验证码正确**之后才会出现（网易云先验码再判风控）；
   // 验证码错误时上游直接返回 503，不会走到这一步。
   10004: { status: 403, message: '该账号登录存在安全风险（新注册账号首次在非官方设备登录常见），请改用网易云 App 内登录，或更换网络后重试' },
   '-460': { status: 429, message: '网易云检测到当前网络环境存在风险，请更换网络（切换蜂窝/WiFi）或稍后再试' },
+  '-462': { status: 403, message: '网易云触发安全验证，请稍后重试或改用网易云 App 登录', preferUpstream: true },
 };
 
 /**
@@ -65,9 +70,16 @@ function toAuthError(err) {
 
   // 风控类错误是可恢复的：上游给了 redirectUrl，就把它做成可执行的风险处置，
   // 客户端在 WebView 里完成验证后重试即可，不需要用户自己去找入口。
-  const risk = buildRisk(err && err.meta && err.meta.upstream);
+  const upstream = err && err.meta && err.meta.upstream;
+  const risk = buildRisk(upstream);
   if (risk) {
     return new AppError(risk.hint, hint.status, { code, risk });
+  }
+  if (hint.preferUpstream) {
+    const rawMsg = String(upstream?.message || upstream?.msg || '').trim();
+    if (rawMsg && !/^(bad request|error|\d+)$/i.test(rawMsg)) {
+      return new AppError(rawMsg, hint.status, { code });
+    }
   }
   return new AppError(hint.message, hint.status, { code });
 }
@@ -245,7 +257,13 @@ function createNeteaseProvider({ config, trackIndex }) {
         phone,
         ctcode: String(countrycode),
         timestamp: Date.now(),
-      }, { cookie: deviceCookie }).catch((err) => {
+      }, { cookie: deviceCookie, ip: client.freshCallIp() }).catch((err) => {
+        const up = err?.meta?.upstream;
+        console.warn('[netease/auth] sendCode failed:', {
+          code: err?.code ?? null,
+          upstreamMsg: up?.message || up?.msg || err?.message || '',
+          hasRisk: Boolean(up?.redirectUrl || up?.redirect_url),
+        });
         const mapped = toAuthError(err);
         if (mapped) {
           throw new AppError(`验证码发送失败：${mapped.message}`, mapped.status, {
@@ -291,6 +309,12 @@ function createNeteaseProvider({ config, trackIndex }) {
           timestamp: Date.now(),
         }, { cookie: deviceCookie })
         .catch((err) => {
+          const up = err?.meta?.upstream;
+          console.warn('[netease/auth] loginCellphone failed:', {
+            code: err?.code ?? null,
+            upstreamMsg: up?.message || up?.msg || err?.message || '',
+            hasRisk: Boolean(up?.redirectUrl || up?.redirect_url),
+          });
           // 验证码错误 / 号码未注册等业务码在 client 层已抛成 AppError，这里换成对用户有意义的提示
           const mapped = toAuthError(err);
           if (mapped) throw mapped;
@@ -380,9 +404,13 @@ function createNeteaseProvider({ config, trackIndex }) {
       };
     }
 
-    /** 二维码登录：生成（匿名即可，不需要客户端登录态） */
+    /**
+     * 二维码登录：生成（携带已登记匿名设备身份 + os=pc，与上游 type=3 桌面端扫码对齐）。
+     */
     async function qr() {
-      const keyResp = await client.get('/login/qr/key', { timestamp: Date.now() });
+      const deviceCookie = await client.cookieWithDevice();
+      const qrCookie = mergeCookies(deviceCookie, 'os=pc');
+      const keyResp = await client.get('/login/qr/key', { timestamp: Date.now() }, { cookie: qrCookie });
       const key = keyResp?.data?.unikey;
       if (!key) throw new AppError('网易云二维码生成失败', 502);
       const createResp = await client.get('/login/qr/create', {
@@ -391,55 +419,83 @@ function createNeteaseProvider({ config, trackIndex }) {
         timestamp: Date.now(),
       });
       const qrImg = createResp?.data?.qrimg || '';
+      const qrUrl = createResp?.data?.qrurl || `https://music.163.com/login?codekey=${key}`;
       if (!qrImg) throw new AppError('网易云二维码图片获取失败', 502);
-      return { key, qrImg, expireSec: 180 };
+      return { key, qrImg, qrUrl, expireSec: 180 };
     }
 
     /**
      * 二维码轮询（800 过期 / 801 待扫 / 802 已扫待确认 / 803 成功）。
-     * 成功时把 cookie 串原样返回给客户端保存；服务端不持有。
+     * 成功时把包含 MUSIC_U 的完整清洗 Cookie 串返回给客户端保存；服务端不持有。
      */
     async function check(key) {
       if (!key) throw new AppError('缺少二维码 key', 400);
+      const deviceCookie = await client.cookieWithDevice();
+      const qrCookie = mergeCookies(deviceCookie, 'os=pc');
       // 800/801/802/803 是登录轮询的正常状态码，不能当错误抛出
-      const resp = await client.get(
-        '/login/qr/check',
-        { key, timestamp: Date.now() },
-        { allowCodes: [800, 801, 802, 803] }
-      );
+      let rawResp;
+      try {
+        rawResp = await client.request(
+          '/login/qr/check',
+          { key, timestamp: Date.now() },
+          { allowCodes: [800, 801, 802, 803], cookie: qrCookie }
+        );
+      } catch (err) {
+        // 上游 vendor login_qr_check.js catch 块引用了块级未定义变量 result.cookie，
+        // 上游被拒时会抛出 ReferenceError: result is not defined，翻译为可理解提示。
+        if (/result is not defined/i.test(String(err?.message || ''))) {
+          console.warn('[netease/auth] qr check upstream rejected (vendor catch ReferenceError)');
+          throw new AppError('网易云扫码状态查询被上游拒绝，请刷新二维码或稍后重试', 502, {
+            code: 'NETEASE_QR_CHECK_REJECTED',
+          });
+        }
+        throw err;
+      }
+
+      const resp = rawResp?.body || {};
       const code = Number(resp?.code);
       if (code === 803) {
-        const rawCookie = String(resp?.cookie || '').trim();
-        const cookie = sanitizeNeteaseCookie(rawCookie) || rawCookie;
-        if (cookie) {
-          let userId = resp?.account?.userId || null;
-          let nickname = null;
-          // 用临时客户端补昵称，避免把用户 cookie 写进宿主会话
-          try {
-            const probe = new NeteaseClient(config, { raw: cookie });
-            const info = await probe.get('/login/status', { timestamp: Date.now() });
-            const profile = info?.data?.profile || info?.profile || {};
-            userId = profile.userId || userId;
-            nickname = profile.nickname || null;
-          } catch {
-            /* 昵称拿不到不影响登录 */
-          }
-
-          // 仅在有状态部署时才落盘
-          if (!stateless) client.saveAccount({ cookie, userId, nickname });
-
-          return {
-            status: 4,
-            account: true,
-            userid: userId,
-            nickname,
-            cookie,
-          };
+        // 同时合并 Set-Cookie 响应头与 body.cookie，避免任一路径丢失 MUSIC_U / __csrf
+        const fromHeader = cookiesToString(rawResp?.cookie);
+        const fromBody = String(resp?.cookie || '').trim();
+        const cookie = mergeCookies(fromBody, fromHeader) || sanitizeNeteaseCookie(fromBody) || fromBody;
+        if (!cookie || !/(?:^|;\s*)MUSIC_U=[^;]+/.test(cookie)) {
+          console.warn('[netease/auth] qr 803 missing MUSIC_U cookie');
+          throw new AppError('扫码已确认但未获取到有效登录凭证（缺少 MUSIC_U），请刷新二维码重试', 502, {
+            code: 803,
+          });
         }
+
+        let userId = resp?.account?.userId || null;
+        let nickname = resp?.nickname || null;
+        // 用临时客户端补昵称，避免把用户 cookie 写进宿主会话
+        try {
+          const probe = new NeteaseClient(config, { raw: cookie });
+          const info = await probe.get('/login/status', { timestamp: Date.now() });
+          const profile = info?.data?.profile || info?.profile || {};
+          userId = profile.userId || userId;
+          nickname = profile.nickname || nickname;
+        } catch {
+          /* 昵称拿不到不影响登录 */
+        }
+
+        // 仅在有状态部署时才落盘
+        if (!stateless) client.saveAccount({ cookie, userId, nickname });
+
+        return {
+          status: 4,
+          account: true,
+          userid: userId,
+          nickname,
+          cookie,
+        };
       }
       // 映射成统一状态：0 过期 / 1 待扫码 / 2 待确认
       const mapped = code === 800 ? 0 : code === 802 ? 2 : 1;
-      return { status: mapped, account: false };
+      const out = { status: mapped, account: false };
+      if (mapped === 2 && resp?.nickname) out.nickname = String(resp.nickname);
+      if (mapped === 2 && resp?.avatarUrl) out.avatarUrl = String(resp.avatarUrl);
+      return out;
     }
 
     function logout() {

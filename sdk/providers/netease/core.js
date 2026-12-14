@@ -51,6 +51,7 @@ let routeTable = null;
 let routeList = null;
 let vendorRequest = null;
 let cookieTool = null;
+let defaultCnIp = '';
 
 /**
  * 上游 `util/request.js` 在 **模块加载时** 就会同步读取 `%TMP%/anonymous_token`，
@@ -111,18 +112,32 @@ function cookieToObject(cookie) {
   }
 }
 
+/** 生成一个随机国内 IP（沿用上游 util/index.js 的号段），避免多人/多实例撞同一固定 IP 触发 406 */
+function randomCnIp() {
+  getVendorRequest();
+  if (cookieTool && typeof cookieTool.generateRandomChineseIP === 'function') {
+    return cookieTool.generateRandomChineseIP();
+  }
+  return '';
+}
+
+/** 进程级默认国内 IP（未显式配置 NETEASE_CALL_IP 时用于常规查询请求） */
+function getDefaultIp() {
+  if (!defaultCnIp) defaultCnIp = randomCnIp();
+  return defaultCnIp;
+}
+
 /**
- * 请求函数注入器，等价于上游 server.js 里的那段包装：
- * 把调用方 IP 塞进 options（第 4 个参数），其余原样透传。
+ * 请求函数注入器：
+ * 上游 util/request.js 签名为 createRequest(uri, data, options)（第 3 个参数是 options）。
+ * 把调用方 IP 塞进 options（不覆盖显式传入的 ip / realIP），其余参数原样透传。
  */
-function makeRequester(ip) {
-  const request = getVendorRequest();
-  return (...params) => {
-    const args = [...params];
-    const options = args[3] ? { ...args[3] } : {};
+function makeRequester(ip, requestFn) {
+  const request = requestFn || getVendorRequest();
+  return (uri, data, opts, ...rest) => {
+    const options = opts && typeof opts === 'object' ? { ...opts } : {};
     if (!options.ip && !options.realIP && ip) options.ip = ip;
-    args[3] = options;
-    return request(...args);
+    return request(uri, data, options, ...rest);
   };
 }
 
@@ -212,5 +227,8 @@ module.exports = {
   hasRoute,
   cookieToObject,
   ensureTokenFile,
+  makeRequester,
+  randomCnIp,
+  getDefaultIp,
   PASS_THROUGH_CODES,
 };

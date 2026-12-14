@@ -187,16 +187,28 @@ class NeteaseClient {
     const core = require('./core');
     deviceInitPromise = (async () => {
       try {
+        const regIp = this.callIp || core.getDefaultIp();
         const { body, cookie } = await core.call(
           '/register/anonimous',
           { timestamp: Date.now() },
-          { ip: this.callIp }
+          { ip: regIp }
         );
         const deviceId = global.deviceId;
         if (Number(body?.code) !== 200 || !deviceId) return null;
+        const cleanCookie = sanitizeNeteaseCookie((cookie || []).join('; '));
+        // 同步写入上游 anonymous_token 文件（与上游 generateConfig.js 一致）
+        const musicA = /(?:^|;\s*)MUSIC_A=([^;]+)/.exec(cleanCookie)?.[1];
+        if (musicA) {
+          try {
+            fs.writeFileSync(core.TOKEN_FILE, musicA, 'utf8');
+          } catch {
+            /* 忽略临时目录写入失败 */
+          }
+        }
         deviceProfile = {
           deviceId: String(deviceId),
-          cookie: sanitizeNeteaseCookie((cookie || []).join('; ')),
+          cookie: cleanCookie,
+          ip: regIp,
         };
         return deviceProfile;
       } catch (err) {
@@ -220,6 +232,16 @@ class NeteaseClient {
     const device = await this.ensureDevice();
     if (!device) return this.cookie;
     return mergeCookies(device.cookie, `deviceId=${device.deviceId}`, this.cookie);
+  }
+
+  /**
+   * 为短信验证码等易触发单 IP 频控的接口分配出口 IP：
+   * 若显式配置了 NETEASE_CALL_IP 则遵守配置，否则每次分配独立随机国内 IP，避免多用户并发触发 406。
+   */
+  freshCallIp() {
+    if (this.callIp) return this.callIp;
+    if (this.mode !== 'inprocess') return '';
+    return require('./core').randomCnIp();
   }
 
   /**
@@ -261,7 +283,7 @@ class NeteaseClient {
     let result;
     try {
       result = await core.call(route, query, {
-        ip: options.ip || this.callIp,
+        ip: options.ip || this.callIp || core.getDefaultIp(),
       });
     } catch (err) {
       throw this.normalize(err, route);
@@ -354,4 +376,4 @@ function cookiesToString(list) {
   return pairs.join('; ');
 }
 
-module.exports = { NeteaseClient, cookiesToString, sanitizeNeteaseCookie };
+module.exports = { NeteaseClient, cookiesToString, sanitizeNeteaseCookie, mergeCookies };

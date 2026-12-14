@@ -25,8 +25,8 @@ bin/*
 *.sln
 *.sw?
 .env
-# 运行时数据（登录态 / 缓存 / 第三方音源落地文件）
-data/
+# 运行时数据（仅忽略仓库根目录 data/，不得误忽略 sdk/vendor/netease/data/deviceid.txt）
+/data/
 
 # 旧单文件实现备份
 legacy/

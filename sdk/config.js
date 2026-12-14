@@ -74,8 +74,8 @@ const config = {
     baseUrl: (process.env.NETEASE_API_BASE || 'http://127.0.0.1:3000').replace(/\/+$/, ''),
     timeoutMs: Number(process.env.NETEASE_TIMEOUT_MS || 12_000),
     enabled: process.env.NETEASE_ENABLED !== '0',
-    // 上游要求透传客户端 IP（部分地区/接口会校验），默认用一个国内 IP
-    callIp: process.env.NETEASE_CALL_IP || '116.25.146.177',
+    // 上游要求透传客户端 IP（部分地区/接口会校验）；留空则自动生成随机国内 IP，避免共用公共示例 IP 触发 406 频控
+    callIp: process.env.NETEASE_CALL_IP || '',
     // 无状态模式：服务端不持有账号，登录态由客户端携带
     stateless: process.env.NETEASE_STATELESS !== '0',
   },
