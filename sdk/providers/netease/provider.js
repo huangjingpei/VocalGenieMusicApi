@@ -197,7 +197,10 @@ function createNeteaseProvider({ config, trackIndex }) {
         ext,
         trial: Boolean(freeTrial),
         ...(freeTrial
-          ? { trialSec: Math.max(0, Number(freeTrial.end) - Number(freeTrial.start)) || 32 }
+          ? {
+              trialStartSec: Math.max(0, Math.round(Number(freeTrial.start) || 0)),
+              trialSec: Math.max(0, Math.round(Number(freeTrial.end) - Number(freeTrial.start))) || 32,
+            }
           : {}),
         cached: false,
       };

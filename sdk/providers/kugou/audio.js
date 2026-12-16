@@ -75,7 +75,15 @@ function createKugouAudio({ session, call, search, config, urlCache, cacheScope 
     const trialHash = offset?.offset_hash || offset?.clip_hash;
     if (!trialHash) return null;
 
-    const trialSec = offset.end_ms ? Math.round(offset.end_ms / 1000) : 60;
+    const startMs = Math.max(0, Number(offset.start_ms) || 0);
+    const endMs = Math.max(0, Number(offset.end_ms) || 0);
+    const trialStartSec = Math.round(startMs / 1000);
+    const trialSec =
+      endMs > startMs
+        ? Math.round((endMs - startMs) / 1000)
+        : endMs > 0
+          ? Math.round(endMs / 1000)
+          : 60;
 
     let resp;
     try {
@@ -104,6 +112,7 @@ function createKugouAudio({ session, call, search, config, urlCache, cacheScope 
       size: offset.end_byte ? Number(offset.end_byte) + 1 : 0,
       ext: 'mp3',
       trial: true,
+      trialStartSec,
       trialSec,
     };
   }

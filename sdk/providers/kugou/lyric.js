@@ -37,14 +37,15 @@ function createKugouLyric({ session, call, config }) {
     return attempts;
   }
 
-  /** 搜索候选：命中第一档非空结果即止 */
+  /** 搜索候选：命中第一档非空结果即止（酷狗 /v1/search 的 duration 单位为毫秒） */
   async function searchCandidates(track) {
+    const durationMs = track.durationSec ? Math.round(Number(track.durationSec) * 1000) : 0;
     for (const attempt of buildAttempts(track)) {
       let resp;
       try {
         // eslint-disable-next-line no-await-in-loop
         resp = await searchLyricMod(
-          { ...attempt, duration: track.durationSec || 0, cookie: session.cookie },
+          { ...attempt, duration: durationMs, cookie: session.cookie },
           call
         );
       } catch {
@@ -56,16 +57,34 @@ function createKugouLyric({ session, call, config }) {
     return [];
   }
 
-  /** 候选排序：hash 精确匹配 > 元信息相似 */
+  /** 计算候选歌词时长与音频时长差（秒），缺任一方返回 null */
+  function durationDiffSec(track, cand) {
+    const trackSec = Number(track.durationSec) || 0;
+    const rawCand = Number(cand?.duration) || 0;
+    if (trackSec <= 0 || rawCand <= 0) return null;
+    const candSec = rawCand > 1000 ? rawCand / 1000 : rawCand;
+    return Math.abs(candSec - trackSec);
+  }
+
+  /** 候选排序：hash 精确匹配 > 歌名歌手匹配 > 时长接近 */
   function orderCandidates(track, candidates) {
     const targetHash = String(track.hash || '').toUpperCase();
     return [...candidates].sort((a, b) => {
-      const aHash = String(a.hash || '').toUpperCase() === targetHash ? 1 : 0;
-      const bHash = String(b.hash || '').toUpperCase() === targetHash ? 1 : 0;
+      const aHash = targetHash && String(a.hash || '').toUpperCase() === targetHash ? 1 : 0;
+      const bHash = targetHash && String(b.hash || '').toUpperCase() === targetHash ? 1 : 0;
       if (aHash !== bHash) return bHash - aHash;
+
       const aMatch = matchesTrack(track, a) ? 1 : 0;
       const bMatch = matchesTrack(track, b) ? 1 : 0;
-      return bMatch - aMatch;
+      if (aMatch !== bMatch) return bMatch - aMatch;
+
+      const aDiff = durationDiffSec(track, a);
+      const bDiff = durationDiffSec(track, b);
+      const aClose = aDiff != null && aDiff <= 8 ? 1 : 0;
+      const bClose = bDiff != null && bDiff <= 8 ? 1 : 0;
+      if (aClose !== bClose) return bClose - aClose;
+      if (aDiff != null && bDiff != null && aDiff !== bDiff) return aDiff - bDiff;
+      return 0;
     });
   }
 
@@ -90,18 +109,34 @@ function createKugouLyric({ session, call, config }) {
     const candidates = await searchCandidates(track);
     if (!candidates.length) throw new AppError('暂未找到该曲目的歌词', 404);
 
+    const targetHash = String(track.hash || '').toUpperCase();
     const limit = config.kugou.lyricCandidateLimit;
     for (const cand of orderCandidates(track, candidates).slice(0, limit)) {
+      const isExactHash = Boolean(targetHash) && String(cand.hash || '').toUpperCase() === targetHash;
+      const durDiff = durationDiffSec(track, cand);
+      // 非精确 hash 命中时，时长相差超过 12 秒通常是不同编曲/Live/DJ/另一首歌，直接拒收避免词曲错位
+      if (!isExactHash && durDiff != null && durDiff > 12) {
+        continue;
+      }
+
       // eslint-disable-next-line no-await-in-loop
       const text = await fetchLrc(cand);
       if (!text) continue;
 
       const meta = parseLrcMeta(text);
-      // 有 [ti] 时以 LRC 元信息为准，否则退回候选相似度
-      const ok = meta.ti
-        ? matchesTrack({ title: track.title, artist: '' }, { song: meta.ti }) ||
-          matchesTrack(track, { song: meta.ti, singer: meta.ar || '' })
-        : matchesTrack(track, cand);
+      let ok;
+      if (isExactHash) {
+        // hash 精确匹配音频文件：除非 LRC 内 [ti:] 明确与当前歌名冲突，否则放行
+        ok = meta.ti
+          ? matchesTrack({ title: track.title, artist: '' }, { song: meta.ti, singer: meta.ar || '' })
+          : true;
+      } else if (meta.ti) {
+        // 非 hash 命中必须同时核验歌名与歌手，绝不把同歌手另一首歌张冠李戴
+        ok = matchesTrack(track, { song: meta.ti, singer: meta.ar || cand.singer || '' });
+      } else {
+        ok = matchesTrack(track, cand);
+      }
+
       if (ok) {
         return {
           lrc: text,

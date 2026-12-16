@@ -233,26 +233,70 @@ function similarity(a, b) {
 }
 
 /**
- * 判断候选是否与曲目「像同一首」。
+ * 判断两个归一化歌名是否匹配（防止单字/超短串误包含另一首完全不同的歌）。
+ */
+function titlesMatch(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const minLen = Math.min(a.length, b.length);
+  const maxLen = Math.max(a.length, b.length);
+  if (minLen >= 2 && minLen / maxLen >= 0.45 && (a.includes(b) || b.includes(a))) {
+    return true;
+  }
+  return minLen >= 2 && similarity(a, b) >= 0.6;
+}
+
+/**
+ * 判断两个歌手字段是否兼容（任一方为空则放行，双方均非空时要求至少命中一位共同歌手）。
+ */
+function artistsCompatible(trackArtist, candArtist) {
+  const rawA = String(trackArtist || '').trim();
+  const rawB = String(candArtist || '').trim();
+  if (!rawA || !rawB) return true;
+
+  const normA = normalizeKey(rawA);
+  const normB = normalizeKey(rawB);
+  if (!normA || !normB) return true;
+  if (normA === normB || normA.includes(normB) || normB.includes(normA)) return true;
+
+  const splitTokens = (s) =>
+    s
+      .split(/[/、,&，;；+]+/)
+      .map((part) => normalizeKey(part))
+      .filter((t) => t.length >= 2);
+
+  const tokensA = splitTokens(rawA);
+  const tokensB = splitTokens(rawB);
+  for (const ta of tokensA) {
+    for (const tb of tokensB) {
+      if (ta === tb || ta.includes(tb) || tb.includes(ta)) return true;
+    }
+  }
+  return similarity(normA, normB) >= 0.5;
+}
+
+/**
+ * 判断候选是否与曲目「确为同一首歌」。
  *
- * 酷狗歌词候选的 song/singer 字段并不可靠（常互换），因此调用方传入的多个
- * 字段都会参与比对：任一字段与歌名互相包含、或相似度达标即算命中。
+ * 严禁仅凭歌手名相同就放行（否则会给 A 歌塞进同歌手 B 歌的歌词！）。
+ * 兼容酷狗候选偶发 song/singer 字段互换：正向或互换方向满足「歌名匹配且歌手兼容」才算命中。
  *
  * @param {{title: string, artist?: string}} track
  * @param {{song?: string, singer?: string}} cand
  */
 function matchesTrack(track, cand) {
   const tTitle = normalizeKey(track.title);
-  const tArtist = normalizeKey(track.artist);
-  const fields = [normalizeKey(cand.song), normalizeKey(cand.singer)].filter(Boolean);
-  if (!fields.length) return false;
+  if (!tTitle) return false;
+  const cSong = normalizeKey(cand.song);
+  const cSinger = normalizeKey(cand.singer);
+  if (!cSong && !cSinger) return false;
 
-  const includesEither = (target) =>
-    Boolean(target) && fields.some((f) => f.includes(target) || target.includes(f));
-
-  if (includesEither(tTitle)) return true;
-  if (tTitle && fields.some((f) => similarity(tTitle, f) >= 0.5)) return true;
-  if (includesEither(tArtist)) return true;
+  if (cSong && titlesMatch(tTitle, cSong) && artistsCompatible(track.artist, cand.singer)) {
+    return true;
+  }
+  if (cSinger && titlesMatch(tTitle, cSinger) && artistsCompatible(track.artist, cand.song)) {
+    return true;
+  }
   return false;
 }
 
