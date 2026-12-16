@@ -110,17 +110,24 @@ function createKugouProvider({ config, trackIndex }) {
       const sqGoods = relate.find((g) => g && (g.level === 5 || g.quality === 'flac'));
       const rawImg = String(item?.trans_param?.union_cover || item?.img || '');
       const durationMs = Number(item?.info?.duration || 0);
+      // 必须以 privilege_lite 返回的真实 album_audio_id（即 MixSongID）为准；
+      // 若回源失败，宁可置 0（让 /v5/url 严格按 hash 解析），也绝不把旧版 uid 里的 Audioid/Scid 误传为 album_audio_id。
+      const resolvedAlbumAudioId = Number(item?.album_audio_id) || 0;
+      const transParam = item?.trans_param || {};
 
       return {
         uid: `kugou:${hash}:${audioId}`,
         provider: 'kugou',
         sourceId: hash,
         hash,
-        audioid: Number(item?.album_audio_id) || audioId,
+        albumAudioId: resolvedAlbumAudioId,
+        audioid: resolvedAlbumAudioId,
         albumId: Number(item?.album_id) || 0,
-        mixSongId: '',
+        mixSongId: resolvedAlbumAudioId ? String(resolvedAlbumAudioId) : '',
         hqHash: hqGoods?.hash ? String(hqGoods.hash).toUpperCase() : '',
         sqHash: sqGoods?.hash ? String(sqGoods.hash).toUpperCase() : '',
+        ogg128Hash: transParam.ogg_128_hash ? String(transParam.ogg_128_hash).toUpperCase() : '',
+        ogg320Hash: transParam.ogg_320_hash ? String(transParam.ogg_320_hash).toUpperCase() : '',
         title: title || hash,
         artist,
         album: String(item?.albumname || '').trim(),
@@ -131,7 +138,7 @@ function createKugouProvider({ config, trackIndex }) {
         hasSQ: Boolean(sqGoods?.hash),
         payType: Number(item?.pay_type) || 0,
         privilege: Number(item?.privilege) || 0,
-        native: item || { FileHash: hash, Audioid: audioId },
+        native: item || { FileHash: hash },
       };
     }
 

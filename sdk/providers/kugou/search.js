@@ -20,19 +20,29 @@ function toTrack(raw) {
   if (!hash) return null;
   const title = String(raw.SongName || '').trim();
   if (!title) return null;
-  const audioId = raw.Audioid ?? 0;
+  // 关键：酷狗 /v2/search/song 中 MixSongID（同 ID）才是真正的 album_audio_id；
+  // Audioid / Scid 是完全不同的音频编号空间，若误传给 /v5/url 的 album_audio_id，
+  // 上游会优先按 album_audio_id 解析出另一首完全无关的歌曲/有声书！
+  const albumAudioId = Number(raw.MixSongID || raw.ID) || 0;
+  const scid = Number(raw.Audioid || raw.Scid) || 0;
+  const transParam = raw.trans_param || {};
 
   return {
-    uid: `kugou:${hash}:${audioId}`,
+    uid: `kugou:${hash}:${albumAudioId}`,
     provider: 'kugou',
     sourceId: String(hash),
     // 酷狗特有的换链参数（provider 内部使用）
     hash,
-    audioid: audioId,
+    albumAudioId,
+    // 兼容字段名：统一对齐为真正的 album_audio_id（MixSongID），避免旧调用方误用 Scid
+    audioid: albumAudioId,
+    scid,
     albumId: raw.AlbumID ?? 0,
-    mixSongId: raw.MixSongID ?? '',
+    mixSongId: albumAudioId ? String(albumAudioId) : '',
     hqHash: raw.HQFileHash ? String(raw.HQFileHash).toUpperCase() : '',
     sqHash: raw.SQFileHash ? String(raw.SQFileHash).toUpperCase() : '',
+    ogg128Hash: transParam.ogg_128_hash ? String(transParam.ogg_128_hash).toUpperCase() : '',
+    ogg320Hash: transParam.ogg_320_hash ? String(transParam.ogg_320_hash).toUpperCase() : '',
     // 统一展示字段
     title,
     artist: String(raw.SingerName || '').trim(),
