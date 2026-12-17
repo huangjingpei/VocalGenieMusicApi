@@ -180,6 +180,12 @@
   .lyric-body .line { color: var(--muted); font-size: 14px; line-height: 2.15; transition: color .2s, transform .2s; padding: 2px 0; }
   .lyric-body .line.active { color: var(--accent); font-size: 16px; font-weight: 600; transform: scale(1.02); }
   .lyric-body .none { color: var(--muted); padding-top: 80px; }
+  /* 逐字卡拉OK：仅当前 active 行按 --p（0~1）渐进上色，切走后自然恢复未高亮态 */
+  .lyric-body .line.active .w {
+    background-image: linear-gradient(to right, var(--accent) 0 calc(var(--p, 0) * 100%), var(--muted) calc(var(--p, 0) * 100%) 100%);
+    -webkit-background-clip: text; background-clip: text;
+    color: transparent; -webkit-text-fill-color: transparent;
+  }
 
   .toast {
     position: fixed; left: 50%; bottom: 120px; transform: translateX(-50%) translateY(20px);
@@ -443,9 +449,11 @@
 
   let current = null;      // 当前曲目
   let playingUid = null;    // 正在播放的 uid
-  let lyricLines = [];      // {t, text}[]
+  let lyricLines = [];      // {t, text, words?}[]
   let lyricTimer = null;
   let lastActiveIdx = -1;
+  let lyricWordRaf = null;  // 逐字填充动画帧
+  let lyricWordNodes = [];  // 当前行的 {el, t, dur}[] 缓存
 
   function toast(msg, isErr) {
     toastEl.textContent = msg;
@@ -814,14 +822,17 @@
     lyricBody.innerHTML = '<div class="none">歌词加载中…</div>';
     lyricLines = [];
     lastActiveIdx = -1;
+    lyricWordNodes = [];
+    stopLyricWords();
     try {
       const data = await api(`/api/lyric?uid=${encodeURIComponent(it.uid)}`);
-      // 服务端 SDK 已把 LRC 解析成结构化行（元信息已剔除、时间轴已排序），
-      // 前端只负责渲染，不再自带解析器。
+      // 服务端 SDK 已把歌词解析成结构化行（元信息已剔除、时间轴已排序），
+      // 逐字歌词(KRC)每行带 words:[{char,t,dur}]，前端只负责渲染。
       lyricLines = (data.lines || [])
         .filter((l) => l && l.text)
-        .map((l) => ({ t: l.t == null ? -1 : l.t, text: l.text }));
+        .map((l) => ({ t: l.t == null ? -1 : l.t, text: l.text, words: l.words || null }));
       renderLyric();
+      startLyricWords();
     } catch (err) {
       lyricBody.innerHTML = `<div class="none">${escapeHtml(err.message || '暂无歌词')}</div>`;
     }
@@ -832,7 +843,22 @@
       lyricBody.innerHTML = '<div class="none">暂无歌词</div>';
       return;
     }
-    lyricBody.innerHTML = lyricLines.map((l, i) => `<div class="line" data-i="${i}">${escapeHtml(l.text)}</div>`).join('');
+    lyricBody.innerHTML = lyricLines
+      .map((l, i) => {
+        // 逐字行：每个字一个 span，带绝对开始时间与持续时长
+        if (l.words && l.words.length) {
+          const spans = l.words
+            .map(
+              (w) =>
+                `<span class="w" data-t="${Number(w.t) || 0}" data-d="${Number(w.dur) || 0}">${escapeHtml(w.char)}</span>`
+            )
+            .join('');
+          return `<div class="line" data-i="${i}">${spans}</div>`;
+        }
+        // 逐行兜底：整行纯文本
+        return `<div class="line" data-i="${i}">${escapeHtml(l.text)}</div>`;
+      })
+      .join('');
   }
 
   function syncLyric() {
@@ -845,13 +871,52 @@
     }
     if (idx === lastActiveIdx) return;
     lastActiveIdx = idx;
+    // 切行前清掉旧行 --p，切到新行先复位再缓存节点，避免回拖进度条闪现残留高亮
+    for (const w of lyricWordNodes) w.el.style.removeProperty('--p');
     const nodes = lyricBody.querySelectorAll('.line');
     nodes.forEach((n, i) => n.classList.toggle('active', i === idx));
     const active = nodes[idx];
     if (active) active.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    // 缓存当前 active 行的逐字节点，供 rAF 逐字推进使用
+    lyricWordNodes = active ? [...active.querySelectorAll('.w')].map((el) => {
+      el.style.setProperty('--p', '0');
+      return {
+        el,
+        t: parseFloat(el.dataset.t) || 0,
+        dur: parseFloat(el.dataset.d) || 0,
+      };
+    }) : [];
   }
 
-  audio.addEventListener('timeupdate', syncLyric);
+  // 逐字卡拉OK：按当前播放时间给每个字写填充进度 --p（0~1）
+  // 抽成独立函数，供 rAF（顺滑）与 timeupdate（后台兜底）共同调用：
+  // 标签页切到后台时 Chrome 会冻结 rAF，但媒体事件 timeupdate 仍会触发，
+  // 因此即使后台播放，逐字进度也不会卡住。
+  function paintLyricWords() {
+    if (!lyricWordNodes.length) return;
+    const t = audio.currentTime;
+    for (const w of lyricWordNodes) {
+      const p = w.dur > 0 ? Math.max(0, Math.min(1, (t - w.t) / w.dur)) : (t >= w.t ? 1 : 0);
+      w.el.style.setProperty('--p', p.toFixed(3));
+    }
+  }
+  // rAF 循环：前台时顺滑推进（抽屉关闭/暂停时休眠，避免空转）
+  function lyricFrame() {
+    lyricWordRaf = requestAnimationFrame(lyricFrame);
+    if (!lyricDrawer.classList.contains('show') || audio.paused) return;
+    paintLyricWords();
+  }
+  function startLyricWords() {
+    stopLyricWords();
+    lyricWordRaf = requestAnimationFrame(lyricFrame);
+  }
+  function stopLyricWords() {
+    if (lyricWordRaf != null) cancelAnimationFrame(lyricWordRaf);
+    lyricWordRaf = null;
+    lyricWordNodes = [];
+  }
+
+  audio.addEventListener('timeupdate', () => { syncLyric(); paintLyricWords(); });
   audio.addEventListener('ended', () => {
     document.querySelectorAll('.row.active').forEach((r) => r.classList.remove('active'));
     playingUid = null;

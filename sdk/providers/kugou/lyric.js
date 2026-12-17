@@ -12,7 +12,7 @@
 const searchLyricMod = require('../../../module/search_lyric');
 const lyricMod = require('../../../module/lyric');
 
-const { matchesTrack, parseLrcMeta, isSyncedLrc } = require('../../core/text');
+const { matchesTrack, parseLrcMeta, isSyncedLrc, isKrc } = require('../../core/text');
 const { AppError } = require('../../core/errors');
 
 function createKugouLyric({ session, call, config }) {
@@ -88,11 +88,11 @@ function createKugouLyric({ session, call, config }) {
     });
   }
 
-  /** 下载单个候选的 LRC */
-  async function fetchLrc(cand) {
+  /** 下载单个候选歌词：fmt='krc' 逐字（decodeLyrics 解出明文）/ 'lrc' 逐行 */
+  async function fetchLyric(cand, fmt) {
     try {
       const resp = await lyricMod(
-        { id: cand.id, accesskey: cand.accesskey, fmt: 'lrc', decode: true, cookie: session.cookie },
+        { id: cand.id, accesskey: cand.accesskey, fmt, decode: true, cookie: session.cookie },
         call
       );
       return String(resp?.body?.decodeContent || '').trim();
@@ -103,7 +103,7 @@ function createKugouLyric({ session, call, config }) {
 
   /**
    * @param {object} track
-   * @returns {Promise<{lrc: string, synced: boolean, title: string, artist: string}>}
+   * @returns {Promise<{lrc: string, format: ('krc'|'lrc'), synced: boolean, title: string, artist: string}>}
    */
   async function lyric(track) {
     const candidates = await searchCandidates(track);
@@ -119,8 +119,20 @@ function createKugouLyric({ session, call, config }) {
         continue;
       }
 
-      // eslint-disable-next-line no-await-in-loop
-      const text = await fetchLrc(cand);
+      // 按配置优先级拉取：默认 krc 逐字优先，上游无逐字结构时回退 lrc
+      const formats = config.kugou.lyricFormat === 'lrc' ? ['lrc', 'krc'] : ['krc', 'lrc'];
+      let text = '';
+      let usedFmt = 'lrc';
+      for (const fmt of formats) {
+        // eslint-disable-next-line no-await-in-loop
+        const candidate = await fetchLyric(cand, fmt);
+        if (!candidate) continue;
+        // 声明 krc 却不含逐字结构（上游无逐字版）→ 视为无效，继续回退
+        if (fmt === 'krc' && !isKrc(candidate)) continue;
+        text = candidate;
+        usedFmt = fmt;
+        break;
+      }
       if (!text) continue;
 
       const meta = parseLrcMeta(text);
@@ -140,7 +152,8 @@ function createKugouLyric({ session, call, config }) {
       if (ok) {
         return {
           lrc: text,
-          synced: isSyncedLrc(text),
+          format: usedFmt, // 'krc' 逐字 / 'lrc' 逐行，交给编排层选解析器
+          synced: isSyncedLrc(text) || usedFmt === 'krc',
           title: track.title,
           artist: track.artist,
         };

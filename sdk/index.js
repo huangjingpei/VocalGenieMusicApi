@@ -45,7 +45,7 @@ const { createSearchService } = require('./services/search-service');
 const { createRanker } = require('./services/ranking');
 const { createResolver } = require('./services/resolver');
 const { AppError } = require('./core/errors');
-const { coverUrl, parseLrc } = require('./core/text');
+const { coverUrl, parseLrc, parseKrc, parseYrc, isKrc, isYrc } = require('./core/text');
 const { withContext } = require('./providers/registry');
 
 /**
@@ -170,17 +170,46 @@ function createMusicSdk(options = {}) {
     const provider = withContext(base, ctx);
     const raw = await provider.lyric(track);
 
-    // 统一在这里把 LRC 解析成结构化行，客户端不必各自写正则：
-    // 上游 LRC 混着 [ti:] [ar:] [hash:] [offset:] 等元信息行，
-    // 客户端若简单按行切会把它们当歌词显示。
-    const parsed = raw?.lrc ? parseLrc(raw.lrc) : { synced: false, meta: {}, lines: [], plain: '', lrc: '' };
+    // 统一在这里把歌词解析成结构化行，客户端不必各自写正则：
+    // - 逐字 KRC（酷狗）：parseKrc 产出带 words 的行 + 标准增强型 LRC（enhancedLrc）
+    // - 逐字 YRC（网易云）：parseYrc 产出带 words 的行 + 标准增强型 LRC（enhancedLrc）
+    // - 逐行 LRC（兜底）：parseLrc 产出 {t, text} 行
+    // 两者对外统一为 lines[]，逐字歌词额外带 words:[{char,t,dur}] 与 enhancedLrc；
+    // lrc 保持干净逐行版，确保老版本客户端/播放器绝不把 <mm:ss.xx> 当正文显示。
+    const useKrc = raw?.format === 'krc' && isKrc(raw?.lrc);
+    const useYrc = !useKrc && raw?.format === 'yrc' && isYrc(raw?.lrc);
+    let parsed = raw?.lrc
+      ? (useKrc ? parseKrc(raw.lrc) : (useYrc ? parseYrc(raw.lrc) : parseLrc(raw.lrc)))
+      : { synced: false, meta: {}, lines: [], plain: '', lrc: '' };
+
+    // 极端情况下上游声明的逐字文件结构异常导致空行，自动回退逐行 LRC
+    let resolvedFormat = useKrc ? 'krc' : (useYrc ? 'yrc' : 'lrc');
+    if ((!parsed.lines || !parsed.lines.length) && raw?.fallbackLrc) {
+      parsed = parseLrc(raw.fallbackLrc);
+      resolvedFormat = 'lrc';
+    }
+
+    const hasWords = parsed.lines.some((l) => Array.isArray(l.words) && l.words.length > 0);
+    if (!hasWords) resolvedFormat = 'lrc';
+
     const translated = raw?.translatedLrc ? parseLrc(raw.translatedLrc) : null;
+    const { fallbackLrc: _ignoredFallback, ...publicRaw } = raw || {};
 
     return {
       uid,
-      ...raw,
-      // lrc 换成清洗后的版本：客户端直接拿去喂播放器也不会显示元信息标签
+      provider: track.provider,
+      ...publicRaw,
+      // 对外标注实际格式：'krc'（酷狗逐字）| 'yrc'（网易云逐字）| 'lrc'（逐行兜底）
+      format: resolvedFormat,
+      // 是否具备逐字时间轴（客户端判断逐字渲染的统一开关）
+      wordSynced: hasWords,
+      // 逐字原文（仅 KRC / YRC）：保留给需要自行解析的客户端
+      krc: resolvedFormat === 'krc' ? parsed.krc : null,
+      yrc: resolvedFormat === 'yrc' ? parsed.yrc : null,
+      // lrc 保持清洗后的逐行版本：兼容旧版播放器与老 App 试听页，不会泄露元信息或 <mm:ss.xx> 标签
       lrc: parsed.lrc,
+      // 标准增强型 LRC（[mm:ss.xx]<mm:ss.xx>字...<end_ts>），供原生演唱页/C++ 引擎直接逐字渲染；非逐字时为 null
+      enhancedLrc: hasWords ? parsed.enhancedLrc : null,
       // synced 以解析结果为准（原字段只看正则，会把只有元信息的文件误判为同步）
       synced: parsed.synced,
       meta: parsed.meta,

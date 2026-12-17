@@ -67,6 +67,8 @@ const config = {
     mac: process.env.KUGOU_API_MAC || '02:00:00:00:00:00',
     // 歌词候选最多验证几个，避免过多上游请求
     lyricCandidateLimit: 4,
+    // 歌词格式优先级：krc 逐字（默认）→ lrc 逐行回退；设为 'lrc' 则只按行级优先
+    lyricFormat: process.env.KUGOU_LYRIC_FORMAT === 'lrc' ? 'lrc' : 'krc',
     // 生成设备指纹用的「客户端 IP」，酷狗只是占位，不参与校验
     callIp: process.env.WEB_CALL_IP || '127.0.0.1',
     // 无状态模式：服务端不持有账号，登录态由客户端每次请求携带

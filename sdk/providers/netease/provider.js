@@ -19,7 +19,7 @@ const crypto = require('node:crypto');
 
 const { TtlCache } = require('../../core/cache');
 const { AppError, buildRisk } = require('../../core/errors');
-const { guessExt } = require('../../core/text');
+const { guessExt, isSyncedLrc, isYrc } = require('../../core/text');
 const { NeteaseClient, cookiesToString, sanitizeNeteaseCookie, mergeCookies } = require('./client');
 
 /** 前端 br → 网易云音质档位 */
@@ -226,18 +226,32 @@ function createNeteaseProvider({ config, trackIndex }) {
       const cached = shared.lyric.get(track.uid);
       if (cached) return { ...cached, cached: true };
 
-      const json = await client.get('/lyric', { id: track.sourceId });
-      const lrc = String(json?.lrc?.lyric || '').trim();
-      if (!lrc) throw new AppError('该曲目暂无歌词', 404);
+      // 优先调新版 /lyric/new（同时返回 yrc 逐字 + lrc 逐行 + tlyric 翻译）；
+      // 若外部 HTTP 代理未挂载 /lyric/new，则自动回退到 /lyric
+      let json;
+      try {
+        json = await client.get('/lyric/new', { id: track.sourceId });
+      } catch {
+        json = await client.get('/lyric', { id: track.sourceId });
+      }
 
+      const rawYrc = String(json?.yrc?.lyric || '').trim();
+      const rawLrc = String(json?.lrc?.lyric || '').trim();
+      const useYrc = isYrc(rawYrc);
+      if (!useYrc && !rawLrc) throw new AppError('该曲目暂无歌词', 404);
+
+      const translatedLrc = String(json?.tlyric?.lyric || json?.ytlrc?.lyric || '').trim() || null;
       const result = {
         uid: track.uid,
+        provider: 'netease',
         title: track.title,
         artist: track.artist,
-        synced: /\[\d{1,3}:\d{2}/.test(lrc),
-        lrc,
+        format: useYrc ? 'yrc' : 'lrc',
+        synced: useYrc || isSyncedLrc(rawLrc),
+        lrc: useYrc ? rawYrc : rawLrc,
+        fallbackLrc: useYrc && rawLrc ? rawLrc : null,
         // 有翻译时一并返回，前端可选用
-        translatedLrc: String(json?.tlyric?.lyric || '').trim() || null,
+        translatedLrc,
         cached: false,
       };
       shared.lyric.set(track.uid, result);

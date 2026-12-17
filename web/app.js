@@ -64,7 +64,14 @@ function createApp() {
   app.use('/', createSystemRoutes(deps));
 
   // 静态前端（放最后，避免吞掉 API 路由）
-  app.use(express.static(config.paths.public));
+  // HTML 禁用缓存：前端改动后普通刷新即可生效，避免用户看到旧界面误以为功能没上线
+  app.use(
+    express.static(config.paths.public, {
+      setHeaders(res, filePath) {
+        if (/\.html?$/i.test(filePath)) res.setHeader('Cache-Control', 'no-store, must-revalidate');
+      },
+    })
+  );
 
   return { app, sdk, store, ctx: { config, sdk, store } };
 }
